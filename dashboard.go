@@ -33,6 +33,7 @@ type dashboardData struct {
 	BaseURL       string
 	CSRF          string
 	Keys          []keyView
+	Chart         usageChart
 	Recent        []UsageRow
 	NewKey        *newKeyView // shown once, right after creating a key
 	Editing       string      // name of the key being edited, if any
@@ -62,6 +63,11 @@ func (g *Guard) dashboardData(r *http.Request, withOllama bool) (*dashboardData,
 	if d.Recent, err = g.store.RecentUsage(50); err != nil {
 		return nil, err
 	}
+	days, err := g.store.DailyUsage(g.now(), 14)
+	if err != nil {
+		return nil, err
+	}
+	d.Chart = buildChart(days, g.now())
 	d.ExampleModel = "llama3.2"
 	if withOllama {
 		d.OllamaVersion, d.Installed = g.ollamaInfo()
@@ -149,7 +155,7 @@ func (g *Guard) renderDashboard(w http.ResponseWriter, r *http.Request, d *dashb
 	w.Header().Set("Cache-Control", "no-store") // a new key may be on the page
 	w.Header().Set("X-Frame-Options", "DENY")
 	name := "page"
-	if p := r.URL.Query().Get("part"); p == "keys" || p == "recent" {
+	if p := r.URL.Query().Get("part"); p == "keys" || p == "recent" || p == "chart" {
 		name = p
 	}
 	if err := dashboardTmpl.ExecuteTemplate(w, name, d); err != nil {
@@ -453,8 +459,8 @@ const dashboardHTML = `{{define "page"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ollama-guard</title>
 <style>
-:root{color-scheme:light dark;--fg:#1a1a1a;--muted:#6b6b6b;--line:#e6e6e6;--soft:#f6f6f4;--accent:#2f6fed;--bad:#c62828;--ok:#1b7f3b;--bg:#fff}
-@media (prefers-color-scheme:dark){:root{--fg:#ececec;--muted:#9a9a9a;--line:#2e2e2e;--soft:#1c1c1c;--bg:#121212;--accent:#7aa5ff;--bad:#ff6b6b;--ok:#5fd38a}}
+:root{color-scheme:light dark;--fg:#1a1a1a;--muted:#6b6b6b;--line:#e6e6e6;--soft:#f6f6f4;--accent:#2f6fed;--bar:#2f6fed;--bad:#c62828;--ok:#1b7f3b;--bg:#fff}
+@media (prefers-color-scheme:dark){:root{--fg:#ececec;--muted:#9a9a9a;--line:#2e2e2e;--soft:#1c1c1c;--bg:#121212;--accent:#7aa5ff;--bar:#6496f8;--bad:#ff6b6b;--ok:#5fd38a}}
 *{box-sizing:border-box}
 body{font:14px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--fg);background:var(--bg);margin:0 auto;max-width:1040px;padding:28px 20px 60px}
 h1{font-size:20px;margin:0}h2{font-size:15px;margin:32px 0 10px}
@@ -476,6 +482,12 @@ label{display:block;font-size:12px;color:var(--muted)}
 input[type=text]{width:100%;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);margin-top:3px}
 .check{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--fg)}
 .hint{font-size:12px;color:var(--muted);margin-top:8px}
+.chart{position:relative}.chart svg{width:100%;height:auto;display:block}
+.chart .grid{stroke:var(--line);stroke-width:1}.chart .bar{fill:var(--bar)}
+.chart .hit{fill:transparent}.chart .slot:hover .hit{fill:var(--line);opacity:.5}
+.chart text{font:11px system-ui,-apple-system,sans-serif;fill:var(--muted)}.chart .vlab{fill:var(--fg)}
+.tip{position:absolute;pointer-events:none;background:var(--fg);color:var(--bg);font-size:12px;padding:4px 8px;border-radius:6px;white-space:nowrap;transform:translate(-50%,-120%)}
+details summary{cursor:pointer;font-size:12px;margin-top:6px}
 .chip{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:2px 4px 0 0;font-size:12px}
 </style></head><body>
 <header id="top"><h1>ollama-guard</h1>
@@ -498,6 +510,8 @@ API key: {{.Token}}</pre>
 
 {{if .Error}}<div class="card" style="border-color:var(--bad)"><span class="bad">{{.Error}}</span></div>{{end}}
 {{if .Saved}}<div class="card" style="border-color:var(--ok)"><span class="ok">Saved changes to “{{.Saved}}”.</span> Apps keep using the same key.</div>{{end}}
+
+<div id="chart">{{template "chart" .}}</div>
 
 <div id="keys">{{template "keys" .}}</div>
 
@@ -530,12 +544,20 @@ document.addEventListener('click', function (e) {
     b.textContent = 'Copied'; setTimeout(function () { b.textContent = 'Copy'; }, 1500);
   });
 });
+document.addEventListener('mousemove', function (e) {
+  var tip = document.getElementById('tip'); if (!tip) return;
+  var slot = e.target.closest && e.target.closest('.slot');
+  if (!slot) { tip.hidden = true; return; }
+  var box = tip.parentElement.getBoundingClientRect();
+  tip.textContent = slot.dataset.tip; tip.hidden = false;
+  tip.style.left = (e.clientX - box.left) + 'px'; tip.style.top = (e.clientY - box.top) + 'px';
+});
 document.addEventListener('submit', function (e) {
   if (e.target.matches('form.revoke') && !confirm('Revoke this key? Apps using it stop working immediately.')) e.preventDefault();
 });
 setInterval(function () {
   if (document.hidden) return;
-  ['keys', 'recent'].forEach(function (part) {
+  ['chart', 'keys', 'recent'].forEach(function (part) {
     fetch(location.origin + '/guard?part=' + part, {credentials: 'same-origin'})
       .then(function (r) { return r.ok ? r.text() : null; })
       .then(function (h) { if (h) document.getElementById(part).innerHTML = h; });
@@ -543,6 +565,16 @@ setInterval(function () {
 }, 10000);
 </script>
 </body></html>{{end}}
+
+{{define "chart"}}{{with .Chart}}<h2>Tokens per day <span class="muted" style="font-weight:400;font-size:13px">· last 14 days, UTC · {{n .TotalTokens}} tokens, {{n .TotalReqs}} requests</span></h2>
+{{if .Empty}}<div class="card muted">No requests in the last 14 days yet. Make one with a key and it shows up here.</div>{{else}}
+<div class="chart"><svg viewBox="0 0 {{.W}} {{.H}}" role="img" aria-label="Tokens per day for the last 14 days, {{n .TotalTokens}} in total">
+{{range .Grid}}<line x1="44" x2="720" y1="{{.Y}}" y2="{{.Y}}" class="grid"/><text x="38" y="{{.Y}}" dy="0.32em" text-anchor="end">{{.Label}}</text>
+{{end}}{{range .Bars}}<g class="slot" data-tip="{{.Tip}}"><rect class="hit" x="{{.SlotX}}" y="0" width="{{.SlotW}}" height="{{$.Chart.Base}}"/>{{if .Path}}<path class="bar" d="{{.Path}}"/>{{end}}{{if .ValueLabel}}<text class="vlab" x="{{.LabelX}}" y="{{.LabelY}}" text-anchor="middle">{{.ValueLabel}}</text>{{end}}</g>
+{{end}}<text x="{{.FirstLabelX}}" y="164" text-anchor="middle">{{.FirstLabel}}</text><text x="{{.LastLabelX}}" y="164" text-anchor="middle">Today</text>
+</svg><div class="tip" id="tip" hidden></div></div>
+<details><summary>Show as table</summary><table><tr><th>Day (UTC)</th><th class="num">Tokens</th><th class="num">Requests</th></tr>
+{{range .Bars}}<tr><td>{{.DayLabel}}{{if .IsToday}} (today){{end}}</td><td class="num">{{n .Tokens}}</td><td class="num">{{n .Requests}}</td></tr>{{end}}</table></details>{{end}}{{end}}{{end}}
 
 {{define "keys"}}<h2>Keys</h2>
 <table><tr><th>Name</th><th>Key</th><th>Models</th><th class="num">Requests today</th><th class="num">Tokens today</th><th>Per minute</th><th>Last used</th><th></th></tr>

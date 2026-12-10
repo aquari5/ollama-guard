@@ -109,3 +109,42 @@ func TestServiceFiles(t *testing.T) {
 		t.Errorf("percent quoting: %s", systemdQuote(`50%`))
 	}
 }
+
+func TestChartHelpers(t *testing.T) {
+	for v, want := range map[float64]string{0: "0", 950: "950", 5000: "5,000", 10000: "10K", 162193: "162K", 25500: "25.5K", 1500000: "1.5M", 2000000: "2M"} {
+		if got := compact(v); got != want {
+			t.Errorf("compact(%v) = %s, want %s", v, got, want)
+		}
+	}
+	for v, want := range map[float64]float64{0: 1, 7: 10, 120: 200, 162193: 200000, 450: 500, 1000: 1000} {
+		if got := niceCeil(v); got != want {
+			t.Errorf("niceCeil(%v) = %v, want %v", v, got, want)
+		}
+	}
+	now := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	days := make([]DayUsage, 14)
+	for i := range days {
+		days[i].Day = dayStart(now).AddDate(0, 0, i-13)
+	}
+	days[3].Tokens, days[3].Requests = 500, 2
+	c := buildChart(days, now)
+	if c.Empty || c.TotalTokens != 500 || len(c.Bars) != 14 || !c.Bars[13].IsToday || c.Bars[3].Path == "" || c.Bars[2].Path != "" || c.Bars[3].ValueLabel != "500" {
+		t.Fatalf("chart: %+v", c)
+	}
+}
+
+func TestDailyUsageFillsGaps(t *testing.T) {
+	st, err := OpenStore(filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now()
+	st.LogUsage(UsageRow{TS: now.AddDate(0, 0, -2), KeyID: 1, Method: "POST", Path: "/api/chat", PromptTokens: 10, CompletionTokens: 5})
+	st.LogUsage(UsageRow{TS: now, KeyID: 1, Method: "POST", Path: "/api/chat", PromptTokens: 1, CompletionTokens: 1})
+	st.LogUsage(UsageRow{TS: now.AddDate(0, 0, -30), KeyID: 1, Method: "POST", Path: "/api/chat", PromptTokens: 99})
+	d, err := st.DailyUsage(now, 14)
+	if err != nil || len(d) != 14 || d[13].Tokens != 2 || d[11].Tokens != 15 || d[12].Requests != 0 {
+		t.Fatalf("%v %+v", err, d)
+	}
+}
