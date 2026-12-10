@@ -47,7 +47,8 @@ expect_code 200 "request 3" "http://$GUARD/api/tags" -H "Authorization: Bearer $
 expect_code 429 "daily request limit" "http://$GUARD/api/tags" -H "Authorization: Bearer $KEY"
 "$BIN" keys edit alice --rpd 10 > /dev/null
 expect_code 200 "same key works after edit" "http://$GUARD/api/tags" -H "Authorization: Bearer $KEY"
-expect_code 401 "dashboard without login" "http://$GUARD/guard"
+expect_code 303 "dashboard without login redirects" "http://$GUARD/guard"
+expect_code 200 "login page" "http://$GUARD/guard/login"
 expect_code 200 "dashboard with login" -u "admin:$PASS" "http://$GUARD/guard"
 expect_code 200 "metrics with login" -u "admin:$PASS" "http://$GUARD/metrics"
 "$BIN" keys revoke alice > /dev/null

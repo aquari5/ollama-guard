@@ -351,15 +351,23 @@ func TestDashboardAndMetricsNeedPassword(t *testing.T) {
 	tok := h.key(Key{Name: "alice", RPD: 100})
 	h.do("POST", "/api/chat", tok, `{"model":"llama3.2"}`)
 	h.lastUsage()
-	for _, p := range []string{"/guard", "/metrics"} {
-		resp, _ := http.Get(h.srv.URL + p)
+	noRedirect := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for p, want := range map[string]int{"/guard": 303, "/metrics": 401, "/guard/api/usage": 401} {
+		resp, err := noRedirect.Get(h.srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
 		resp.Body.Close()
-		if resp.StatusCode != 401 {
-			t.Fatalf("%s without password: %d", p, resp.StatusCode)
+		if resp.StatusCode != want {
+			t.Fatalf("%s without password: %d, want %d", p, resp.StatusCode, want)
 		}
 		// a normal API key must not open the dashboard either
-		if code, _ := h.do("GET", p, tok, ""); code != 401 {
-			t.Fatalf("%s with API key: %d", p, code)
+		req, _ := http.NewRequest("GET", h.srv.URL+p, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, _ = noRedirect.Do(req)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("%s with API key: %d", p, resp.StatusCode)
 		}
 	}
 	get := func(p string) string {
@@ -531,9 +539,13 @@ func (h *harness) adminForm(path string, vals url.Values, origin string) (int, s
 func TestDashboardCreatesAndRevokesKeys(t *testing.T) {
 	h := newHarness(t)
 	vals := url.Values{"csrf": {h.guard.csrf}, "name": {"alice"}, "rpd": {"1,000"}, "tpd": {"200k"}, "models": {"llama3*, qwen2.5:7b"}}
-	code, page := h.adminForm("/guard/keys", vals, "")
-	if code != 200 || !strings.Contains(page, "Copy it now") {
-		t.Fatalf("create: %d", code)
+	code, _ := h.adminForm("/guard/keys", vals, "")
+	if code != 303 {
+		t.Fatalf("create should redirect: %d", code)
+	}
+	page := h.adminCreate(vals)
+	if !strings.Contains(page, "Copy it now") {
+		t.Fatal("created key not shown after redirect")
 	}
 	i := strings.Index(page, `id="tok">`)
 	token := page[i+len(`id="tok">`) : i+len(`id="tok">`)+43]
@@ -544,7 +556,7 @@ func TestDashboardCreatesAndRevokesKeys(t *testing.T) {
 	if code, _ := h.do("GET", "/api/tags", token, ""); code != 200 {
 		t.Fatal("new key should work right away")
 	}
-	if code, _ := h.adminForm("/guard/keys/revoke", url.Values{"csrf": {h.guard.csrf}, "name": {"alice"}}, ""); code != 303 {
+	if code, _ := h.adminForm("/guard/keys/revoke", url.Values{"csrf": {h.guard.csrf}, "name": {"alice-2"}}, ""); code != 303 {
 		t.Fatalf("revoke: %d", code)
 	}
 	if code, _ := h.do("GET", "/api/tags", token, ""); code != 401 {
@@ -737,4 +749,41 @@ func TestOldDatabaseIsUpgraded(t *testing.T) {
 	if err != nil || k == nil || !k.ExpiresAt.IsZero() {
 		t.Fatalf("old key after upgrade: %+v %v", k, err)
 	}
+}
+
+// adminCreate posts the create form and follows the redirect like a
+// browser, returning the page that shows the new key. A second visit to the
+// same page must not show the key again.
+func (h *harness) adminCreate(vals url.Values) string {
+	h.t.Helper()
+	v := url.Values{}
+	for k, vs := range vals {
+		v[k] = vs
+	}
+	v.Set("name", vals.Get("name")+"-2")
+	req, _ := http.NewRequest("POST", h.srv.URL+"/guard/keys", strings.NewReader(v.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("admin", "s3cret")
+	client := &http.Client{CheckRedirect: func(r *http.Request, via []*http.Request) error {
+		r.SetBasicAuth("admin", "s3cret")
+		return nil
+	}}
+	resp, err := client.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	again, _ := http.NewRequest("GET", resp.Request.URL.String(), nil)
+	again.SetBasicAuth("admin", "s3cret")
+	resp2, err := http.DefaultClient.Do(again)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	b2, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if strings.Contains(string(b2), "Copy it now") {
+		h.t.Fatal("the new key must be shown only once")
+	}
+	return string(b)
 }

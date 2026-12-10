@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +27,8 @@ type Guard struct {
 	csrf      string
 	metrics   *Metrics
 	limiter   *rpmLimiter
+	logins    *loginThrottle
+	flash     *flashStore
 	now       func() time.Time
 }
 
@@ -60,6 +61,8 @@ func NewGuard(st *Store, upstream, adminHash string) (*Guard, error) {
 		csrf:      csrf,
 		metrics:   NewMetrics(),
 		limiter:   &rpmLimiter{hits: map[int64][]time.Time{}},
+		logins:    &loginThrottle{fails: map[string][]time.Time{}},
+		flash:     &flashStore{items: map[string]flashItem{}},
 		now:       time.Now,
 	}
 	g.proxy = &httputil.ReverseProxy{
@@ -92,6 +95,12 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case p == "/metrics":
 		g.requireAdmin(w, r, g.serveMetrics)
+		return
+	case p == "/guard/login":
+		g.serveLogin(w, r)
+		return
+	case p == "/guard/logout":
+		g.serveLogout(w, r)
 		return
 	case p == "/guard" || strings.HasPrefix(p, "/guard/"):
 		g.requireAdmin(w, r, g.serveDashboard)
@@ -366,24 +375,6 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]string{"error": msg, "code": code})
-}
-
-func (g *Guard) requireAdmin(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	hash := g.adminHash
-	if hash == "" {
-		hash, _ = g.store.Setting(settingAdminHash)
-	}
-	if hash == "" {
-		http.Error(w, "dashboard disabled: run 'ollama-guard reset-password' to set a password", http.StatusNotFound)
-		return
-	}
-	user, pass, ok := r.BasicAuth()
-	if !ok || user != "admin" || subtle.ConstantTimeCompare([]byte(hashToken(pass)), []byte(hash)) != 1 {
-		w.Header().Set("WWW-Authenticate", `Basic realm="ollama-guard"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	next(w, r)
 }
 
 // rpmLimiter is a sliding one-minute window per key, kept in memory.

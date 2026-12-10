@@ -120,6 +120,10 @@ CREATE TABLE IF NOT EXISTS usage (
 	duration_ms       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS sessions (
+	hash       TEXT PRIMARY KEY,
+	expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
 	name  TEXT PRIMARY KEY,
 	value TEXT NOT NULL
@@ -443,4 +447,32 @@ func parseExpiry(s string, now time.Time) (time.Time, error) {
 		}
 	}
 	return time.Time{}, errors.New(`use e.g. 12h, 7d, 2w, a date like 2027-01-31, or "never"`)
+}
+
+func (s *Store) CreateSession(hash string, expires time.Time) error {
+	if _, err := s.db.Exec(`DELETE FROM sessions WHERE expires_at < ?`, time.Now().Unix()); err != nil {
+		return err
+	}
+	_, err := s.db.Exec(`INSERT INTO sessions (hash, expires_at) VALUES (?, ?)`, hash, expires.Unix())
+	return err
+}
+
+func (s *Store) SessionValid(hash string, now time.Time) (bool, error) {
+	var exp int64
+	err := s.db.QueryRow(`SELECT expires_at FROM sessions WHERE hash = ?`, hash).Scan(&exp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && now.Unix() < exp, err
+}
+
+func (s *Store) DeleteSession(hash string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE hash = ?`, hash)
+	return err
+}
+
+// DeleteAllSessions logs every browser out (used when the password changes).
+func (s *Store) DeleteAllSessions() error {
+	_, err := s.db.Exec(`DELETE FROM sessions`)
+	return err
 }

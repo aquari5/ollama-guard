@@ -333,7 +333,10 @@ func cmdResetPassword(args []string) error {
 	if err := st.SetSetting(settingAdminHash, hashToken(pw)); err != nil {
 		return err
 	}
-	fmt.Printf("New dashboard login: admin / %s\n(takes effect immediately; a password set with --admin-password still wins)\n", pw)
+	if err := st.DeleteAllSessions(); err != nil {
+		return err
+	}
+	fmt.Printf("New dashboard login: admin / %s\n(takes effect immediately and logs out every browser; a password set with --admin-password still wins)\n", pw)
 	return nil
 }
 

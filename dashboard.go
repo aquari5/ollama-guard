@@ -6,10 +6,12 @@ import (
 	"errors"
 	"html/template"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,6 +29,7 @@ type dashboardData struct {
 	Upstream      string
 	OllamaVersion string // empty when Ollama does not answer
 	Installed     []string
+	ExampleModel  string // a model to use in copy-paste snippets
 	BaseURL       string
 	CSRF          string
 	Keys          []keyView
@@ -59,8 +62,12 @@ func (g *Guard) dashboardData(r *http.Request, withOllama bool) (*dashboardData,
 	if d.Recent, err = g.store.RecentUsage(50); err != nil {
 		return nil, err
 	}
+	d.ExampleModel = "llama3.2"
 	if withOllama {
 		d.OllamaVersion, d.Installed = g.ollamaInfo()
+		if len(d.Installed) > 0 {
+			d.ExampleModel = d.Installed[0]
+		}
 	}
 	return d, nil
 }
@@ -117,6 +124,9 @@ func (g *Guard) serveDashboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		d.Saved = q.Get("saved")
+		if id := q.Get("created"); id != "" {
+			d.NewKey = g.flash.take(id, g.now())
+		}
 		if name := q.Get("edit"); name != "" {
 			k, err := g.store.KeyByName(name)
 			if err != nil {
@@ -219,10 +229,55 @@ func (g *Guard) dashCreateKey(w http.ResponseWriter, r *http.Request) {
 	if len(errs) > 0 {
 		d.Error, d.Form = strings.Join(errs, ". "), form
 		w.WriteHeader(http.StatusBadRequest)
-	} else {
-		d.NewKey = &newKeyView{Name: k.Name, Token: token}
+		g.renderDashboard(w, r, d)
+		return
 	}
-	g.renderDashboard(w, r, d)
+	// Redirect so reloading the page cannot create the key twice; the new
+	// key is handed over once through a short-lived, single-use flash.
+	id, err := g.flash.put(newKeyView{Name: k.Name, Token: token}, g.now())
+	if err != nil {
+		g.dashError(w, err)
+		return
+	}
+	http.Redirect(w, r, "/guard?created="+id+"#top", http.StatusSeeOther)
+}
+
+// flashStore hands a freshly created key to the next page view, once.
+type flashStore struct {
+	mu    sync.Mutex
+	items map[string]flashItem
+}
+
+type flashItem struct {
+	key     newKeyView
+	expires time.Time
+}
+
+func (f *flashStore) put(k newKeyView, now time.Time) (string, error) {
+	id, err := randomSecret(12)
+	if err != nil {
+		return "", err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, it := range f.items {
+		if now.After(it.expires) {
+			delete(f.items, i)
+		}
+	}
+	f.items[id] = flashItem{k, now.Add(5 * time.Minute)}
+	return id, nil
+}
+
+func (f *flashStore) take(id string, now time.Time) *newKeyView {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	it, ok := f.items[id]
+	delete(f.items, id)
+	if !ok || now.After(it.expires) {
+		return nil
+	}
+	return &it.key
 }
 
 func (g *Guard) dashEditKey(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +430,7 @@ var dashboardTmpl = template.Must(template.New("d").Funcs(template.FuncMap{
 		case d < 48*time.Hour:
 			return "expires in " + strconv.Itoa(int(d.Hours())) + " h"
 		}
-		return "expires in " + strconv.Itoa(int(d.Hours()/24)) + " days"
+		return "expires in " + strconv.Itoa(int(math.Round(d.Hours()/24))) + " days"
 	},
 	"ago": func(t time.Time) string {
 		if t.IsZero() {
@@ -423,15 +478,16 @@ input[type=text]{width:100%;font:inherit;padding:6px 8px;border:1px solid var(--
 .hint{font-size:12px;color:var(--muted);margin-top:8px}
 .chip{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:0 8px;margin:2px 4px 0 0;font-size:12px}
 </style></head><body>
-<header><h1>ollama-guard</h1>
+<header id="top"><h1>ollama-guard</h1>
 {{if .OllamaVersion}}<span class="ok">● Ollama {{.OllamaVersion}} connected</span>{{else}}<span class="bad">● Ollama is not answering at {{.Upstream}}. Start it with <code>ollama serve</code></span>{{end}}
-<span class="muted">Limits reset at 00:00 UTC</span></header>
+<span class="muted">Limits reset at 00:00 UTC</span>
+<form method="post" action="/guard/logout" style="margin-left:auto"><input type="hidden" name="csrf" value="{{.CSRF}}"><button>Log out</button></form></header>
 
 {{with .NewKey}}<div class="card new">
 <strong>Key for “{{.Name}}” created.</strong> Copy it now, it is not shown again.
 <div class="copyrow" style="margin:10px 0 14px"><code id="tok">{{.Token}}</code><button class="primary" data-copy="tok">Copy</button></div>
 <div class="muted">curl</div>
-<pre>curl {{$.BaseURL}}/api/chat -H "Authorization: Bearer {{.Token}}" -d '{"model":"llama3.2","messages":[{"role":"user","content":"Hi"}]}'</pre>
+<pre>curl {{$.BaseURL}}/api/chat -H "Authorization: Bearer {{.Token}}" -d '{"model":"{{$.ExampleModel}}","messages":[{"role":"user","content":"Hi"}]}'</pre>
 <div class="muted">Python (OpenAI SDK)</div>
 <pre>from openai import OpenAI
 client = OpenAI(base_url="{{$.BaseURL}}/v1", api_key="{{.Token}}")</pre>
