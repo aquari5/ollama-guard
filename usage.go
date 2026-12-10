@@ -93,3 +93,66 @@ func (b *usageBody) Close() error {
 	})
 	return err
 }
+
+// sseUsageStripper removes usage-only events ("choices": [] plus "usage")
+// from an OpenAI-style event stream. It is used when the guard asked Ollama
+// for usage on the client's behalf, so clients that read choices[0] of every
+// chunk keep working. Everything else passes through as soon as each event
+// is complete.
+type sseUsageStripper struct {
+	src io.ReadCloser
+	in  []byte
+	out []byte
+	err error
+}
+
+const maxSSEEvent = 4 << 20
+
+func (s *sseUsageStripper) Read(p []byte) (int, error) {
+	for len(s.out) == 0 && s.err == nil {
+		buf := make([]byte, 32<<10)
+		n, err := s.src.Read(buf)
+		s.in = append(s.in, buf[:n]...)
+		for {
+			i := bytes.Index(s.in, []byte("\n\n"))
+			if i < 0 {
+				break
+			}
+			ev := s.in[:i+2]
+			if !isUsageOnlyEvent(ev) {
+				s.out = append(s.out, ev...)
+			}
+			s.in = s.in[i+2:]
+		}
+		if len(s.in) > maxSSEEvent { // not the stream we expected; stop filtering
+			s.out, s.in = append(s.out, s.in...), nil
+		}
+		if err != nil {
+			s.out, s.in, s.err = append(s.out, s.in...), nil, err
+		}
+	}
+	if len(s.out) == 0 {
+		return 0, s.err
+	}
+	n := copy(p, s.out)
+	s.out = s.out[n:]
+	return n, nil
+}
+
+func (s *sseUsageStripper) Close() error { return s.src.Close() }
+
+func isUsageOnlyEvent(ev []byte) bool {
+	line := bytes.TrimSpace(ev)
+	if !bytes.HasPrefix(line, []byte("data:")) {
+		return false
+	}
+	line = bytes.TrimSpace(line[len("data:"):])
+	if len(line) == 0 || line[0] != '{' {
+		return false
+	}
+	var m struct {
+		Choices []json.RawMessage `json:"choices"`
+		Usage   json.RawMessage   `json:"usage"`
+	}
+	return json.Unmarshal(line, &m) == nil && len(m.Choices) == 0 && len(m.Usage) > 0 && string(m.Usage) != "null"
+}

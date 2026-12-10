@@ -186,6 +186,11 @@ func (s *Store) CreateKey(k Key) (string, error) {
 		return "", err
 	}
 	token := "og_" + secret
+	// A revoked key keeps its usage history but gives up its name, so the
+	// name can be used again ("alice" leaves, a new "alice" arrives).
+	if _, err := s.db.Exec(`UPDATE keys SET name = name || ' (revoked #' || id || ')' WHERE name = ? AND revoked = 1`, k.Name); err != nil {
+		return "", err
+	}
 	_, err = s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		k.Name, token[:9], hashToken(token), k.RPD, k.TPD, k.RPM,
@@ -311,4 +316,31 @@ func boolInt(b bool) int {
 func dayStart(now time.Time) time.Time {
 	y, m, d := now.UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// PruneUsage deletes usage rows older than t and returns how many went.
+func (s *Store) PruneUsage(t time.Time) (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM usage WHERE ts < ?`, t.UnixMilli())
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// LastUsed returns the time of each key's most recent request.
+func (s *Store) LastUsed() (map[int64]time.Time, error) {
+	rows, err := s.db.Query(`SELECT key_id, MAX(ts) FROM usage GROUP BY key_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]time.Time{}
+	for rows.Next() {
+		var id, ts int64
+		if err := rows.Scan(&id, &ts); err != nil {
+			return nil, err
+		}
+		out[id] = time.UnixMilli(ts)
+	}
+	return out, rows.Err()
 }

@@ -17,6 +17,7 @@ type keyView struct {
 	*Key
 	ReqsToday   int64
 	TokensToday int64
+	LastUsed    time.Time
 }
 
 type newKeyView struct{ Name, Token string }
@@ -40,6 +41,10 @@ func (g *Guard) dashboardData(r *http.Request, withOllama bool) (*dashboardData,
 	if err != nil {
 		return nil, err
 	}
+	last, err := g.store.LastUsed()
+	if err != nil {
+		return nil, err
+	}
 	start := dayStart(g.now())
 	d := &dashboardData{Now: g.now(), Upstream: g.upstream.String(), CSRF: g.csrf, BaseURL: baseURL(r), Form: map[string]string{}}
 	for _, k := range keys {
@@ -47,7 +52,7 @@ func (g *Guard) dashboardData(r *http.Request, withOllama bool) (*dashboardData,
 		if err != nil {
 			return nil, err
 		}
-		d.Keys = append(d.Keys, keyView{Key: k, ReqsToday: reqs, TokensToday: toks})
+		d.Keys = append(d.Keys, keyView{Key: k, ReqsToday: reqs, TokensToday: toks, LastUsed: last[k.ID]})
 	}
 	if d.Recent, err = g.store.RecentUsage(50); err != nil {
 		return nil, err
@@ -293,6 +298,21 @@ var dashboardTmpl = template.Must(template.New("d").Funcs(template.FuncMap{
 		return p
 	},
 	"bad": func(status int) bool { return status >= 400 },
+	"ago": func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		d := time.Since(t)
+		switch {
+		case d < time.Minute:
+			return "just now"
+		case d < time.Hour:
+			return strconv.Itoa(int(d.Minutes())) + " min ago"
+		case d < 48*time.Hour:
+			return strconv.Itoa(int(d.Hours())) + " h ago"
+		}
+		return strconv.Itoa(int(d.Hours()/24)) + " days ago"
+	},
 }).Parse(dashboardHTML))
 
 const dashboardHTML = `{{define "page"}}<!doctype html>
@@ -385,7 +405,7 @@ setInterval(function () {
 </body></html>{{end}}
 
 {{define "keys"}}<h2>Keys</h2>
-<table><tr><th>Name</th><th>Key</th><th>Models</th><th class="num">Requests today</th><th class="num">Tokens today</th><th>Per minute</th><th></th></tr>
+<table><tr><th>Name</th><th>Key</th><th>Models</th><th class="num">Requests today</th><th class="num">Tokens today</th><th>Per minute</th><th>Last used</th><th></th></tr>
 {{range .Keys}}<tr{{if .Revoked}} class="muted"{{end}}>
 <td>{{.Name}}{{if .Admin}} <span class="muted">· admin</span>{{end}}{{if .Revoked}} <span class="muted">· revoked</span>{{end}}</td>
 <td><code>{{.Prefix}}…</code></td>
@@ -393,8 +413,9 @@ setInterval(function () {
 <td class="num">{{n .ReqsToday}} / {{limit .RPD}}{{if .RPD}}<div class="bar"><i style="width:{{pct .ReqsToday .RPD}}%"></i></div>{{end}}</td>
 <td class="num">{{n .TokensToday}} / {{limit .TPD}}{{if .TPD}}<div class="bar"><i style="width:{{pct .TokensToday .TPD}}%"></i></div>{{end}}</td>
 <td>{{limit .RPM}}</td>
+<td class="muted">{{ago .LastUsed}}</td>
 <td>{{if not .Revoked}}<form class="revoke" method="post" action="/guard/keys/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="link">Revoke</button></form>{{end}}</td></tr>
-{{else}}<tr><td colspan="7" class="muted">No keys yet. Create one below.</td></tr>{{end}}
+{{else}}<tr><td colspan="8" class="muted">No keys yet. Create one below.</td></tr>{{end}}
 </table>{{end}}
 
 {{define "recent"}}<h2>Last 50 requests</h2>

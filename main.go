@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"flag"
@@ -13,8 +14,11 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 )
@@ -185,6 +189,7 @@ func cmdServe(args []string) error {
 	upstream := fs.String("upstream", envOr("OLLAMA_GUARD_UPSTREAM", "http://127.0.0.1:11434"), "Ollama base URL")
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 	adminPw := fs.String("admin-password", os.Getenv("OLLAMA_GUARD_ADMIN_PASSWORD"), "fixed dashboard password (default: generated on first run)")
+	keepDays := fs.Int("keep-days", envInt("OLLAMA_GUARD_KEEP_DAYS", 90), "delete request logs older than this many days (0 = keep forever)")
 	fs.Parse(args)
 
 	st, err := openDB(*dbPath)
@@ -212,8 +217,43 @@ func cmdServe(args []string) error {
 	log.Printf("listening on %s, forwarding to %s", *listen, *upstream)
 	log.Printf("dashboard: http://localhost%s/guard   database: %s", portOf(*listen), *dbPath)
 	go startupChecks(g.upstream)
+	if *keepDays > 0 {
+		go pruneLoop(st, *keepDays)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
-	return srv.Serve(ln)
+	errc := make(chan error, 1)
+	go func() { errc <- srv.Serve(ln) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		log.Printf("shutting down (waiting up to 30 s for open requests)")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	}
+}
+
+// pruneLoop keeps the request log from growing forever.
+func pruneLoop(st *Store, days int) {
+	for {
+		if n, err := st.PruneUsage(time.Now().AddDate(0, 0, -days)); err != nil {
+			log.Printf("prune usage log: %v", err)
+		} else if n > 0 {
+			log.Printf("deleted %d request log rows older than %d days", n, days)
+		}
+		time.Sleep(24 * time.Hour)
+	}
+}
+
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil {
+		return v
+	}
+	return def
 }
 
 // startupChecks warns about the two mistakes that make the guard useless:

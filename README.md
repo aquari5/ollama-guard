@@ -19,6 +19,8 @@ apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:1143
 - **`doctor`** tells you whether your Ollama is reachable from your network right now.
 - Streaming passes straight through, and token counts come from Ollama's own responses.
 
+![The ollama-guard dashboard: keys with their limits and usage today, a form to create a key, and recent requests](docs/dashboard.jpg)
+
 ## Start in 30 seconds
 
 ```sh
@@ -92,6 +94,8 @@ Tokens are the pieces of text a model reads and writes, and they are what keeps 
 {"error": "daily token limit reached (200000); resets at 00:00 UTC", "code": "daily_tokens"}
 ```
 
+Requests refused for a limit come with status 429 and a `Retry-After` header, so well-behaved clients wait and retry on their own.
+
 | Code | Status | When |
 |---|---|---|
 | `missing_key` / `invalid_key` | 401 | no key, unknown key, revoked key |
@@ -113,7 +117,7 @@ ollama-guard reset-password          new dashboard password
 ollama-guard doctor
 ```
 
-`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_DB`.
+`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--keep-days 90` (how long the request log is kept; 0 = forever), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_KEEP_DAYS`, `OLLAMA_GUARD_DB`.
 
 Data lives in one SQLite file in your user config directory (`~/Library/Application Support/ollama-guard/` on macOS, `~/.config/ollama-guard/` on Linux). Keys and the password are stored only as SHA-256 hashes.
 
@@ -132,6 +136,8 @@ Metrics: `ollama_guard_requests_total{key,model,status}`, `ollama_guard_tokens_t
 
 - Daily limits are checked when a request starts, so one long answer can take a key slightly over its token limit.
 - Per-minute counters live in memory, while daily usage is stored in SQLite and survives restarts.
+- Streamed OpenAI-style answers only carry token counts if the client asks for them. ollama-guard asks Ollama on the client's behalf, counts the tokens, and removes that extra chunk before the client sees it, unless the client asked for it too.
+- Revoking a key frees its name, so you can create a new "alice" while the old key's history stays in the log.
 - ollama-guard speaks plain HTTP. If keys travel over the internet, put HTTPS in front (Caddy, nginx, Cloudflare Tunnel, Tailscale).
 - Need SSO, many providers or cost tracking for hosted APIs? [LiteLLM](https://github.com/BerriAI/litellm) does much more. ollama-guard is for people who want one small thing in front of Ollama that just works.
 

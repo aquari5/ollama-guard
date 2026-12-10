@@ -55,9 +55,20 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		io.WriteString(w, `{"model":"`+req.Model+`","message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":26,"eval_count":3}`+"\n")
 	case "/v1/chat/completions":
+		// Like Ollama: the usage chunk is only sent when the client asks for it.
+		var req struct {
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
+		}
+		json.NewDecoder(r.Body).Decode(&req)
 		w.Header().Set("Content-Type", "text/event-stream")
+		fl := w.(http.Flusher)
 		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n")
-		io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":2,\"total_tokens\":42}}\n\n")
+		fl.Flush()
+		if req.StreamOptions.IncludeUsage {
+			io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":40,\"completion_tokens\":2,\"total_tokens\":42}}\n\n")
+		}
 		io.WriteString(w, "data: [DONE]\n\n")
 	case "/api/pull", "/api/delete":
 		io.WriteString(w, `{"status":"success"}`)
@@ -180,12 +191,19 @@ func TestNonStreamingAndOpenAIUsage(t *testing.T) {
 	if u := h.lastUsage(); u.PromptTokens != 11 || u.CompletionTokens != 7 {
 		t.Fatalf("non-streaming usage: %+v", u)
 	}
+	// The client did not ask for usage: the guard asks Ollama for it (to count
+	// tokens) and removes the extra chunk before the client sees it.
 	code, body := h.do("POST", "/v1/chat/completions", tok, `{"model":"llama3.2","stream":true}`)
-	if code != 200 || !strings.Contains(body, "[DONE]") {
+	if code != 200 || !strings.Contains(body, "[DONE]") || !strings.Contains(body, `"content":"Hi"`) || strings.Contains(body, "usage") {
 		t.Fatalf("openai stream: %d %s", code, body)
 	}
 	if u := h.lastUsage(); u.PromptTokens != 40 || u.CompletionTokens != 2 || u.Path != "/v1/chat/completions" {
 		t.Fatalf("openai usage: %+v", u)
+	}
+	// A client that asks for usage gets it.
+	_, body = h.do("POST", "/v1/chat/completions", tok, `{"model":"llama3.2","stream":true,"stream_options":{"include_usage":true}}`)
+	if !strings.Contains(body, `"usage"`) {
+		t.Fatalf("client asked for usage but did not get it: %s", body)
 	}
 }
 
@@ -558,5 +576,79 @@ func TestParseLimit(t *testing.T) {
 	}
 	if _, err := parseLimit("-5"); err == nil {
 		t.Error("negative should fail")
+	}
+}
+
+func TestRevokedNameCanBeReused(t *testing.T) {
+	h := newHarness(t)
+	old := h.key(Key{Name: "alice"})
+	h.do("GET", "/api/tags", old, "")
+	h.lastUsage()
+	h.store.RevokeKey("alice")
+	fresh := h.key(Key{Name: "alice"}) // must not fail with "already exists"
+	if code, _ := h.do("GET", "/api/tags", fresh, ""); code != 200 {
+		t.Fatal("new alice key should work")
+	}
+	if code, _ := h.do("GET", "/api/tags", old, ""); code != 401 {
+		t.Fatal("old alice key must stay revoked")
+	}
+	if _, err := h.store.CreateKey(Key{Name: "alice"}); err != ErrKeyExists {
+		t.Fatalf("an active name is still unique: %v", err)
+	}
+}
+
+func TestPruneUsage(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "p"})
+	h.do("GET", "/api/tags", tok, "")
+	h.lastUsage()
+	h.store.LogUsage(UsageRow{TS: time.Now().AddDate(0, 0, -100), KeyID: 1, Method: "GET", Path: "/api/tags"})
+	n, err := h.store.PruneUsage(time.Now().AddDate(0, 0, -90))
+	if err != nil || n != 1 {
+		t.Fatalf("pruned %d, %v", n, err)
+	}
+	if rows, _ := h.store.RecentUsage(10); len(rows) != 1 {
+		t.Fatalf("recent row should survive, have %d", len(rows))
+	}
+}
+
+func TestOptionsPreflightNeedsNoKey(t *testing.T) {
+	h := newHarness(t)
+	if code, _ := h.do("OPTIONS", "/api/chat", "", ""); code == 401 {
+		t.Fatal("CORS preflight must not need a key")
+	}
+}
+
+func TestRetryAfterOnLimits(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "r", RPM: 1})
+	h.do("GET", "/api/tags", tok, "")
+	req, _ := http.NewRequest("GET", h.srv.URL+"/api/tags", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 || resp.Header.Get("Retry-After") != "60" {
+		t.Fatalf("got %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+	if s := secondsUntilReset(time.Date(2026, 1, 1, 23, 59, 0, 0, time.UTC)); s != "61" {
+		t.Fatalf("seconds until reset: %s", s)
+	}
+}
+
+func TestSSEStripperKeepsStreaming(t *testing.T) {
+	src := "data: {\"choices\":[{\"delta\":{}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1}}\n\n" +
+		"data: [DONE]\n\n"
+	s := &sseUsageStripper{src: io.NopCloser(&slowReader{data: []byte(src), n: 7})}
+	out, err := io.ReadAll(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n"
+	if string(out) != want {
+		t.Fatalf("got %q", out)
 	}
 }

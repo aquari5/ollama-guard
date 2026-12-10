@@ -32,11 +32,12 @@ type Guard struct {
 }
 
 type reqInfo struct {
-	key    *Key
-	model  string
-	method string
-	path   string
-	start  time.Time
+	key        *Key
+	model      string
+	method     string
+	path       string
+	start      time.Time
+	stripUsage bool // we asked Ollama for a usage chunk the client did not ask for
 }
 
 type ctxKey struct{}
@@ -96,6 +97,11 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.requireAdmin(w, r, g.serveDashboard)
 		return
 	}
+	if r.Method == http.MethodOptions {
+		// CORS preflights carry no credentials; they cost Ollama nothing.
+		g.proxy.ServeHTTP(w, r)
+		return
+	}
 
 	token := extractToken(r)
 	if token == "" {
@@ -116,7 +122,7 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.reject(w, key, http.StatusForbidden, "admin_only", "model management (pull, push, create, copy, delete) needs an admin key")
 		return
 	}
-	model, err := extractModel(r)
+	model, stripUsage, err := inspectBody(r)
 	if err != nil {
 		if errors.Is(err, errBodyTooLarge) {
 			g.reject(w, key, http.StatusRequestEntityTooLarge, "body_too_large", err.Error())
@@ -138,20 +144,23 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if key.RPD > 0 && reqs >= key.RPD {
+			w.Header().Set("Retry-After", secondsUntilReset(now))
 			g.reject(w, key, http.StatusTooManyRequests, "daily_requests", fmt.Sprintf("daily request limit reached (%d); resets at 00:00 UTC", key.RPD))
 			return
 		}
 		if key.TPD > 0 && tokens >= key.TPD {
+			w.Header().Set("Retry-After", secondsUntilReset(now))
 			g.reject(w, key, http.StatusTooManyRequests, "daily_tokens", fmt.Sprintf("daily token limit reached (%d); resets at 00:00 UTC", key.TPD))
 			return
 		}
 	}
 	if key.RPM > 0 && !g.limiter.Allow(key.ID, key.RPM, now) {
+		w.Header().Set("Retry-After", "60")
 		g.reject(w, key, http.StatusTooManyRequests, "rate_limit", fmt.Sprintf("rate limit: %d requests per minute", key.RPM))
 		return
 	}
 
-	info := &reqInfo{key: key, model: model, method: r.Method, path: r.URL.Path, start: now}
+	info := &reqInfo{key: key, model: model, method: r.Method, path: r.URL.Path, start: now, stripUsage: stripUsage}
 	g.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, info)))
 }
 
@@ -179,34 +188,61 @@ const maxRequestBody = 64 << 20
 
 var errBodyTooLarge = fmt.Errorf("request body larger than %d MB", maxRequestBody>>20)
 
-// extractModel reads the JSON body (and puts it back) to find which model
-// the request is for. Ollama uses "model"; some older endpoints use "name".
-func extractModel(r *http.Request) (string, error) {
+// inspectBody reads the JSON body (and puts it back) to find which model the
+// request is for: Ollama uses "model", some older endpoints "name".
+//
+// For streaming OpenAI-style requests it also asks Ollama to append a usage
+// chunk (stream_options.include_usage), because without it streamed answers
+// carry no token counts. stripUsage reports that the client did not ask for
+// that chunk, so it is removed again before the response reaches the client.
+func inspectBody(r *http.Request) (model string, stripUsage bool, err error) {
 	if r.Body == nil || r.Body == http.NoBody || r.Method == http.MethodGet || r.Method == http.MethodHead ||
 		strings.HasPrefix(r.URL.Path, "/api/blobs/") {
-		return "", nil
+		return "", false, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBody+1))
 	r.Body.Close()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(data) > maxRequestBody {
-		return "", errBodyTooLarge
+		return "", false, errBodyTooLarge
 	}
-	r.Body = io.NopCloser(bytes.NewReader(data))
-	r.ContentLength = int64(len(data))
+	defer func() {
+		r.Body = io.NopCloser(bytes.NewReader(data))
+		r.ContentLength = int64(len(data))
+	}()
 	var m struct {
-		Model string `json:"model"`
-		Name  string `json:"name"`
+		Model         string `json:"model"`
+		Name          string `json:"name"`
+		Stream        bool   `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
 	}
 	if json.Unmarshal(data, &m) != nil {
-		return "", nil
+		return "", false, nil
 	}
-	if m.Model != "" {
-		return m.Model, nil
+	model = m.Model
+	if model == "" {
+		model = m.Name
 	}
-	return m.Name, nil
+	if m.Stream && (m.StreamOptions == nil || !m.StreamOptions.IncludeUsage) &&
+		(r.URL.Path == "/v1/chat/completions" || r.URL.Path == "/v1/completions") {
+		var doc map[string]json.RawMessage
+		if json.Unmarshal(data, &doc) == nil {
+			doc["stream_options"] = json.RawMessage(`{"include_usage":true}`)
+			if b, err := json.Marshal(doc); err == nil {
+				data, stripUsage = b, true
+			}
+		}
+	}
+	return model, stripUsage, nil
+}
+
+// secondsUntilReset is the Retry-After value for daily limits.
+func secondsUntilReset(now time.Time) string {
+	return strconv.Itoa(int(dayStart(now).Add(24*time.Hour).Sub(now).Seconds()) + 1)
 }
 
 func (g *Guard) modifyResponse(resp *http.Response) error {
@@ -221,7 +257,11 @@ func (g *Guard) modifyResponse(resp *http.Response) error {
 		}
 	}
 	status := resp.StatusCode
-	resp.Body = newUsageBody(resp.Body, func(u tokenUsage) { g.record(info, status, u) })
+	var body io.ReadCloser = newUsageBody(resp.Body, func(u tokenUsage) { g.record(info, status, u) })
+	if info.stripUsage {
+		body = &sseUsageStripper{src: body}
+	}
+	resp.Body = body
 	return nil
 }
 
