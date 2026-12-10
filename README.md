@@ -12,10 +12,11 @@ apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:1143
 ```
 
 - **A key per person or app.** Works with Ollama clients, the OpenAI SDK and Open WebUI.
-- **Limits per key:** requests per day, tokens per day, requests per minute.
+- **Limits per key:** requests per day, tokens per day, requests per minute. Change them any time without changing the key, and give temporary keys an expiry date.
 - **Model allowlists.** A key can be limited to `llama3*`, and its model list only shows those models.
 - **Downloading and deleting models needs an admin key.**
 - **A dashboard** to create and revoke keys and see who uses what, plus **Prometheus metrics**.
+- **Built-in HTTPS** with automatic Let's Encrypt certificates (`--domain`), and **one command to run it in the background** at startup.
 - **`doctor`** tells you whether your Ollama is reachable from your network right now.
 - Streaming passes straight through, and token counts come from Ollama's own responses.
 
@@ -46,6 +47,25 @@ Open the dashboard, create a key for each person or app, and copy the ready-made
 ollama-guard also warns you at startup if Ollama itself is still reachable from the network, because then people could skip the guard. To fix that, run Ollama with `OLLAMA_HOST=127.0.0.1:11434`. That is already the default for the Ollama desktop app.
 
 **Windows:** download the zip from [Releases](https://github.com/aquari5/ollama-guard/releases). **Go users:** `go install github.com/aquari5/ollama-guard@latest`.
+
+### Keep it running
+
+```sh
+ollama-guard install-service
+```
+
+ollama-guard now runs in the background and starts with your computer (launchd on macOS, systemd on Linux; as root on Linux it becomes a system service). Pass the same flags as for `serve`, e.g. `--listen` or `--domain`. Undo with `ollama-guard uninstall-service`, which keeps your keys and data.
+
+### HTTPS on your own domain
+
+Point a DNS record (e.g. `ai.example.com`) at the machine, open ports 80 and 443, and run:
+
+```sh
+sudo ollama-guard install-service --domain ai.example.com     # Linux server
+ollama-guard install-service --domain ai.example.com          # macOS (no sudo)
+```
+
+ollama-guard gets a certificate from Let's Encrypt, renews it on its own, and redirects plain HTTP to HTTPS. Apps then use `https://ai.example.com/v1`. Using `--domain` means you accept the [Let's Encrypt terms](https://letsencrypt.org/repository/). Have your own certificate? Use `--tls-cert cert.pem --tls-key key.pem` instead.
 
 ### With Docker
 
@@ -98,7 +118,7 @@ Requests refused for a limit come with status 429 and a `Retry-After` header, so
 
 | Code | Status | When |
 |---|---|---|
-| `missing_key` / `invalid_key` | 401 | no key, unknown key, revoked key |
+| `missing_key` / `invalid_key` / `expired_key` | 401 | no key, unknown or revoked key, key past its expiry date |
 | `admin_only` | 403 | pull/push/create/copy/delete with a non-admin key |
 | `model_not_allowed` | 403 | the model is not on the key's allowlist |
 | `daily_requests` / `daily_tokens` / `rate_limit` | 429 | over a limit |
@@ -111,13 +131,17 @@ Everything in the dashboard also works from a terminal:
 ```
 ollama-guard                         start (same as "serve")
 ollama-guard keys create alice --rpd 500 --tpd 200k --models "llama3*"
+ollama-guard keys create guest --expires 7d       # stops working in a week
+ollama-guard keys edit alice --tpd 1m             # same key, new limit
 ollama-guard keys list
 ollama-guard keys revoke alice
 ollama-guard reset-password          new dashboard password
+ollama-guard install-service         run in the background, start with the computer
+ollama-guard uninstall-service
 ollama-guard doctor
 ```
 
-`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--keep-days 90` (how long the request log is kept; 0 = forever), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_KEEP_DAYS`, `OLLAMA_GUARD_DB`.
+`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--keep-days 90` (how long the request log is kept; 0 = forever), `--domain` and `--email` (HTTPS via Let's Encrypt), `--tls-cert`/`--tls-key` (your own certificate), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_KEEP_DAYS`, `OLLAMA_GUARD_DOMAIN`, `OLLAMA_GUARD_EMAIL`, `OLLAMA_GUARD_DB`.
 
 Data lives in one SQLite file in your user config directory (`~/Library/Application Support/ollama-guard/` on macOS, `~/.config/ollama-guard/` on Linux). Keys and the password are stored only as SHA-256 hashes.
 
@@ -138,7 +162,7 @@ Metrics: `ollama_guard_requests_total{key,model,status}`, `ollama_guard_tokens_t
 - Per-minute counters live in memory, while daily usage is stored in SQLite and survives restarts.
 - Streamed OpenAI-style answers only carry token counts if the client asks for them. ollama-guard asks Ollama on the client's behalf, counts the tokens, and removes that extra chunk before the client sees it, unless the client asked for it too.
 - Revoking a key frees its name, so you can create a new "alice" while the old key's history stays in the log.
-- ollama-guard speaks plain HTTP. If keys travel over the internet, put HTTPS in front (Caddy, nginx, Cloudflare Tunnel, Tailscale).
+- If keys travel over the internet, use HTTPS: `--domain` (built in), or your own proxy or tunnel (Caddy, nginx, Cloudflare Tunnel, Tailscale).
 - Need SSO, many providers or cost tracking for hosted APIs? [LiteLLM](https://github.com/BerriAI/litellm) does much more. ollama-guard is for people who want one small thing in front of Ollama that just works.
 
 ## Using it at work?

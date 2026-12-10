@@ -33,10 +33,13 @@ Start:
 
 Commands:
   ollama-guard serve   [--listen :11435] [--upstream http://127.0.0.1:11434] [--admin-password PASS]
-  ollama-guard keys create NAME [--rpd N] [--tpd N] [--rpm N] [--models "llama3*,qwen2.5:7b"] [--admin]
+  ollama-guard keys create NAME [--rpd N] [--tpd N] [--rpm N] [--models "llama3*,qwen2.5:7b"] [--expires 7d] [--admin]
+  ollama-guard keys edit NAME [same flags]   change limits; the key itself stays the same
   ollama-guard keys list
   ollama-guard keys revoke NAME
   ollama-guard reset-password   print a new dashboard password
+  ollama-guard install-service [serve flags]   run in the background and start with the computer
+  ollama-guard uninstall-service
   ollama-guard doctor  [--upstream http://127.0.0.1:11434]
   ollama-guard version
 
@@ -64,6 +67,10 @@ func main() {
 		err = cmdKeys(args)
 	case "reset-password":
 		err = cmdResetPassword(args)
+	case "install-service":
+		err = cmdInstallService(args)
+	case "uninstall-service":
+		err = cmdUninstallService(args)
 	case "doctor":
 		var code int
 		code, err = cmdDoctor(args, os.Stdout)
@@ -162,11 +169,10 @@ func newPassword() (string, error) {
 	return b.String(), nil
 }
 
-func printWelcome(w io.Writer, listen string, fr firstRun) {
+func printWelcome(w io.Writer, base string, fr firstRun) {
 	if fr.AdminKey == "" && fr.Password == "" {
 		return
 	}
-	base := "http://localhost" + portOf(listen)
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "  ollama-guard is ready. Save these now, they are shown only once:")
 	fmt.Fprintln(w)
@@ -190,7 +196,17 @@ func cmdServe(args []string) error {
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
 	adminPw := fs.String("admin-password", os.Getenv("OLLAMA_GUARD_ADMIN_PASSWORD"), "fixed dashboard password (default: generated on first run)")
 	keepDays := fs.Int("keep-days", envInt("OLLAMA_GUARD_KEEP_DAYS", 90), "delete request logs older than this many days (0 = keep forever)")
+	domain := fs.String("domain", os.Getenv("OLLAMA_GUARD_DOMAIN"), "serve HTTPS for this domain (comma-separated for several) with automatic Let's Encrypt certificates")
+	email := fs.String("email", os.Getenv("OLLAMA_GUARD_EMAIL"), "optional contact email for Let's Encrypt expiry notices")
+	certFile := fs.String("tls-cert", "", "serve HTTPS with this certificate file (PEM)")
+	keyFile := fs.String("tls-key", "", "private key for --tls-cert (PEM)")
 	fs.Parse(args)
+	listenSet := false
+	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
+	tlsOpt := tlsOptions{Domains: splitDomains(*domain), Email: *email, CertDir: defaultCertDir(), CertFile: *certFile, KeyFile: *keyFile}
+	if len(tlsOpt.Domains) > 0 && !listenSet && os.Getenv("OLLAMA_GUARD_LISTEN") == "" {
+		*listen = ":443"
+	}
 
 	st, err := openDB(*dbPath)
 	if err != nil {
@@ -209,13 +225,18 @@ func cmdServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", *listen)
+	ln, err := openListener(*listen, tlsOpt)
 	if err != nil {
-		return fmt.Errorf("cannot listen on %s: %w (is ollama-guard already running? choose another port with --listen)", *listen, err)
+		hint := "is ollama-guard already running? choose another port with --listen"
+		if strings.HasSuffix(*listen, ":443") || strings.HasSuffix(*listen, ":80") {
+			hint = "ports below 1024 need root on Linux, or: sudo setcap cap_net_bind_service=+ep $(which ollama-guard)"
+		}
+		return fmt.Errorf("cannot listen on %s: %w (%s)", *listen, err, hint)
 	}
-	printWelcome(os.Stdout, *listen, fr)
+	base := publicBase(*listen, tlsOpt)
+	printWelcome(os.Stdout, base, fr)
 	log.Printf("listening on %s, forwarding to %s", *listen, *upstream)
-	log.Printf("dashboard: http://localhost%s/guard   database: %s", portOf(*listen), *dbPath)
+	log.Printf("dashboard: %s/guard   database: %s", base, *dbPath)
 	go startupChecks(g.upstream)
 	if *keepDays > 0 {
 		go pruneLoop(st, *keepDays)
@@ -325,21 +346,24 @@ func portOf(listen string) string {
 
 func cmdKeys(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: ollama-guard keys create|list|revoke ...")
+		return errors.New("usage: ollama-guard keys create|edit|list|revoke ...")
 	}
 	sub, rest := args[0], args[1:]
 	name, rest := splitName(rest)
 	fs := flag.NewFlagSet("keys "+sub, flag.ExitOnError)
 	dbPath := fs.String("db", defaultDBPath(), "SQLite database path")
-	rpdS := fs.String("rpd", "", "requests per day, e.g. 500 (default: unlimited)")
-	tpdS := fs.String("tpd", "", "tokens per day, e.g. 200k (default: unlimited)")
-	rpmS := fs.String("rpm", "", "requests per minute (default: unlimited)")
-	models := fs.String("models", "", `comma-separated model patterns this key may use, e.g. "llama3*,qwen2.5:7b" (default: all)`)
+	rpdS := fs.String("rpd", "", "requests per day, e.g. 500 (empty = unlimited)")
+	tpdS := fs.String("tpd", "", "tokens per day, e.g. 200k (empty = unlimited)")
+	rpmS := fs.String("rpm", "", "requests per minute (empty = unlimited)")
+	models := fs.String("models", "", `comma-separated model patterns this key may use, e.g. "llama3*,qwen2.5:7b" (empty = all)`)
 	admin := fs.Bool("admin", false, "allow pulling, pushing, creating, copying and deleting models")
+	expires := fs.String("expires", "", `when the key stops working: 12h, 7d, 2w, 2027-01-31 or "never"`)
 	fs.Parse(rest)
 	if name == "" {
 		name = fs.Arg(0)
 	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	st, err := openDB(*dbPath)
 	if err != nil {
@@ -347,26 +371,48 @@ func cmdKeys(args []string) error {
 	}
 	defer st.Close()
 
+	// apply copies the flags that were given onto k.
+	apply := func(k *Key, onlySet bool) error {
+		for _, l := range []struct {
+			flag string
+			val  string
+			dst  *int64
+		}{{"rpd", *rpdS, &k.RPD}, {"tpd", *tpdS, &k.TPD}, {"rpm", *rpmS, &k.RPM}} {
+			if onlySet && !set[l.flag] {
+				continue
+			}
+			n, err := parseLimit(l.val)
+			if err != nil {
+				return fmt.Errorf("--%s: %v", l.flag, err)
+			}
+			*l.dst = n
+		}
+		if !onlySet || set["models"] {
+			k.Models = splitModels(*models)
+		}
+		if !onlySet || set["admin"] {
+			k.Admin = *admin
+		}
+		if !onlySet || set["expires"] {
+			t, err := parseExpiry(*expires, time.Now())
+			if err != nil {
+				return fmt.Errorf("--expires: %v", err)
+			}
+			k.ExpiresAt = t
+		}
+		return nil
+	}
+
 	switch sub {
 	case "create":
 		if name == "" {
-			return errors.New("usage: ollama-guard keys create NAME [--rpd N] [--tpd N] [--rpm N] [--models ...] [--admin]")
+			return errors.New("usage: ollama-guard keys create NAME [--rpd N] [--tpd N] [--rpm N] [--models ...] [--expires 7d] [--admin]")
 		}
-		var ms []string
-		for _, m := range strings.Split(*models, ",") {
-			if m = strings.TrimSpace(m); m != "" {
-				ms = append(ms, m)
-			}
+		k := Key{Name: name}
+		if err := apply(&k, false); err != nil {
+			return err
 		}
-		var limits [3]int64
-		for i, v := range []struct{ flag, val string }{{"--rpd", *rpdS}, {"--tpd", *tpdS}, {"--rpm", *rpmS}} {
-			n, err := parseLimit(v.val)
-			if err != nil {
-				return fmt.Errorf("%s: %v", v.flag, err)
-			}
-			limits[i] = n
-		}
-		token, err := st.CreateKey(Key{Name: name, RPD: limits[0], TPD: limits[1], RPM: limits[2], Models: ms, Admin: *admin})
+		token, err := st.CreateKey(k)
 		if err != nil {
 			return err
 		}
@@ -374,6 +420,26 @@ func cmdKeys(args []string) error {
 		fmt.Println("Use it like this:")
 		fmt.Printf("  curl http://localhost:11435/api/tags -H 'Authorization: Bearer %s'\n", token)
 		fmt.Printf("  OpenAI SDK: base_url=\"http://<host>:11435/v1\", api_key=\"%s\"\n", token)
+		return nil
+	case "edit":
+		if name == "" || len(set) == 0 || (len(set) == 1 && set["db"]) {
+			return errors.New(`usage: ollama-guard keys edit NAME [--rpd N] [--tpd N] [--rpm N] [--models ...] [--expires 7d|never] [--admin=true|false]
+Only the flags you give change; the key itself stays the same, so apps keep working.`)
+		}
+		k, err := st.KeyByName(name)
+		if err != nil {
+			return err
+		}
+		if k == nil {
+			return fmt.Errorf("no active key named %q", name)
+		}
+		if err := apply(k, true); err != nil {
+			return err
+		}
+		if err := st.UpdateKey(*k); err != nil {
+			return err
+		}
+		fmt.Printf("Updated key %q: %s\n", name, describeKey(k))
 		return nil
 	case "list":
 		keys, err := st.ListKeys()
@@ -386,7 +452,7 @@ func cmdKeys(args []string) error {
 		}
 		start := dayStart(time.Now())
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-		fmt.Fprintln(tw, "NAME\tKEY\tREQUESTS TODAY\tTOKENS TODAY\tPER MIN\tMODELS\tFLAGS")
+		fmt.Fprintln(tw, "NAME\tKEY\tREQUESTS TODAY\tTOKENS TODAY\tPER MIN\tMODELS\tEXPIRES\tFLAGS")
 		for _, k := range keys {
 			reqs, toks, err := st.UsageSince(k.ID, start)
 			if err != nil {
@@ -398,13 +464,19 @@ func cmdKeys(args []string) error {
 			}
 			if k.Revoked {
 				flags = append(flags, "revoked")
+			} else if k.Expired(time.Now()) {
+				flags = append(flags, "expired")
 			}
 			ms := "all"
 			if len(k.Models) > 0 {
 				ms = strings.Join(k.Models, ",")
 			}
-			fmt.Fprintf(tw, "%s\t%s…\t%s/%s\t%s/%s\t%s\t%s\t%s\n", k.Name, k.Prefix,
-				fmtInt(reqs), limitStr(k.RPD), fmtInt(toks), limitStr(k.TPD), limitStr(k.RPM), ms, strings.Join(flags, ","))
+			exp := "never"
+			if !k.ExpiresAt.IsZero() {
+				exp = k.ExpiresAt.Local().Format("2006-01-02 15:04")
+			}
+			fmt.Fprintf(tw, "%s\t%s…\t%s/%s\t%s/%s\t%s\t%s\t%s\t%s\n", k.Name, k.Prefix,
+				fmtInt(reqs), limitStr(k.RPD), fmtInt(toks), limitStr(k.TPD), limitStr(k.RPM), ms, exp, strings.Join(flags, ","))
 		}
 		return tw.Flush()
 	case "revoke":
@@ -417,8 +489,35 @@ func cmdKeys(args []string) error {
 		fmt.Printf("Revoked key %q.\n", name)
 		return nil
 	default:
-		return fmt.Errorf("unknown keys command %q (want create, list or revoke)", sub)
+		return fmt.Errorf("unknown keys command %q (want create, edit, list or revoke)", sub)
 	}
+}
+
+func splitModels(s string) []string {
+	var ms []string
+	for _, m := range strings.Split(s, ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			ms = append(ms, m)
+		}
+	}
+	return ms
+}
+
+func describeKey(k *Key) string {
+	ms := "all models"
+	if len(k.Models) > 0 {
+		ms = "models " + strings.Join(k.Models, ",")
+	}
+	exp := "never expires"
+	if !k.ExpiresAt.IsZero() {
+		exp = "expires " + k.ExpiresAt.Local().Format("2006-01-02 15:04")
+	}
+	admin := ""
+	if k.Admin {
+		admin = ", admin"
+	}
+	return fmt.Sprintf("%s requests/day, %s tokens/day, %s/min, %s, %s%s",
+		limitStr(k.RPD), limitStr(k.TPD), limitStr(k.RPM), ms, exp, admin)
 }
 
 func limitStr(n int64) string {

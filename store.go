@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +26,13 @@ type Key struct {
 	Models    []string // allowed model patterns ("*" wildcard), empty = all
 	Admin     bool     // may pull/push/create/copy/delete models
 	Revoked   bool
+	ExpiresAt time.Time // zero = never
 	CreatedAt time.Time
+}
+
+// Expired reports whether the key's expiry time has passed.
+func (k *Key) Expired(now time.Time) bool {
+	return !k.ExpiresAt.IsZero() && !now.Before(k.ExpiresAt)
 }
 
 // AllowsModel reports whether the key may use the named model.
@@ -160,10 +167,40 @@ func OpenStore(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("init database %s: %w", path, err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade database %s: %w", path, err)
+	}
 	return &Store{db: db}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// migrate adds columns introduced after v0.1 to older databases.
+func migrate(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(keys)`)
+	if err != nil {
+		return err
+	}
+	cols := map[string]bool{}
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		cols[name] = true
+	}
+	rows.Close()
+	if !cols["expires_at"] {
+		if _, err := db.Exec(`ALTER TABLE keys ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))
@@ -191,10 +228,10 @@ func (s *Store) CreateKey(k Key) (string, error) {
 	if _, err := s.db.Exec(`UPDATE keys SET name = name || ' (revoked #' || id || ')' WHERE name = ? AND revoked = 1`, k.Name); err != nil {
 		return "", err
 	}
-	_, err = s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err = s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, expires_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		k.Name, token[:9], hashToken(token), k.RPD, k.TPD, k.RPM,
-		strings.Join(k.Models, ","), boolInt(k.Admin), time.Now().Unix())
+		strings.Join(k.Models, ","), boolInt(k.Admin), unixOrZero(k.ExpiresAt), time.Now().Unix())
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE") {
 			return "", ErrKeyExists
@@ -204,14 +241,14 @@ func (s *Store) CreateKey(k Key) (string, error) {
 	return token, nil
 }
 
-const keyCols = `id, name, prefix, rpd, tpd, rpm, models, admin, revoked, created_at`
+const keyCols = `id, name, prefix, rpd, tpd, rpm, models, admin, revoked, expires_at, created_at`
 
 func scanKey(sc interface{ Scan(...any) error }) (*Key, error) {
 	var k Key
 	var models string
 	var admin, revoked int
-	var created int64
-	if err := sc.Scan(&k.ID, &k.Name, &k.Prefix, &k.RPD, &k.TPD, &k.RPM, &models, &admin, &revoked, &created); err != nil {
+	var created, expires int64
+	if err := sc.Scan(&k.ID, &k.Name, &k.Prefix, &k.RPD, &k.TPD, &k.RPM, &models, &admin, &revoked, &expires, &created); err != nil {
 		return nil, err
 	}
 	if models != "" {
@@ -223,6 +260,9 @@ func scanKey(sc interface{ Scan(...any) error }) (*Key, error) {
 	}
 	k.Admin, k.Revoked = admin == 1, revoked == 1
 	k.CreatedAt = time.Unix(created, 0)
+	if expires > 0 {
+		k.ExpiresAt = time.Unix(expires, 0)
+	}
 	return &k, nil
 }
 
@@ -343,4 +383,64 @@ func (s *Store) LastUsed() (map[int64]time.Time, error) {
 		out[id] = time.UnixMilli(ts)
 	}
 	return out, rows.Err()
+}
+
+func unixOrZero(t time.Time) int64 {
+	if t.IsZero() {
+		return 0
+	}
+	return t.Unix()
+}
+
+// KeyByName returns the active (not revoked) key with this name, or nil.
+func (s *Store) KeyByName(name string) (*Key, error) {
+	k, err := scanKey(s.db.QueryRow(`SELECT `+keyCols+` FROM keys WHERE name = ? AND revoked = 0`, name))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return k, err
+}
+
+// UpdateKey changes the limits, models, admin flag and expiry of an active
+// key. The key itself (the secret) stays the same, so apps keep working.
+func (s *Store) UpdateKey(k Key) error {
+	if k.RPD < 0 || k.TPD < 0 || k.RPM < 0 {
+		return errors.New("limits cannot be negative")
+	}
+	res, err := s.db.Exec(`UPDATE keys SET rpd = ?, tpd = ?, rpm = ?, models = ?, admin = ?, expires_at = ?
+		WHERE name = ? AND revoked = 0`,
+		k.RPD, k.TPD, k.RPM, strings.Join(k.Models, ","), boolInt(k.Admin), unixOrZero(k.ExpiresAt), k.Name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("no active key named %q", k.Name)
+	}
+	return nil
+}
+
+// parseExpiry accepts "", "never", "7d", "12h", "2w" or a date "2027-01-31"
+// (end of that day, UTC). It returns the zero time for "never".
+func parseExpiry(s string, now time.Time) (time.Time, error) {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" || s == "never" || s == "0" {
+		return time.Time{}, nil
+	}
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.Add(24*time.Hour - time.Second), nil
+	}
+	if len(s) >= 2 {
+		n, err := strconv.Atoi(s[:len(s)-1])
+		if err == nil && n > 0 {
+			switch s[len(s)-1] {
+			case 'h':
+				return now.Add(time.Duration(n) * time.Hour), nil
+			case 'd':
+				return now.AddDate(0, 0, n), nil
+			case 'w':
+				return now.AddDate(0, 0, 7*n), nil
+			}
+		}
+	}
+	return time.Time{}, errors.New(`use e.g. 12h, 7d, 2w, a date like 2027-01-31, or "never"`)
 }

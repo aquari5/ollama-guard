@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net"
@@ -650,5 +651,90 @@ func TestSSEStripperKeepsStreaming(t *testing.T) {
 	want := "data: {\"choices\":[{\"delta\":{}}]}\n\ndata: [DONE]\n\n"
 	if string(out) != want {
 		t.Fatalf("got %q", out)
+	}
+}
+
+func TestEditKeyKeepsTheSameSecret(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "alice", RPD: 1})
+	h.do("GET", "/api/tags", tok, "")
+	h.lastUsage()
+	if code, _ := h.do("GET", "/api/tags", tok, ""); code != 429 {
+		t.Fatal("limit of 1 should block the second request")
+	}
+	vals := url.Values{"csrf": {h.guard.csrf}, "name": {"alice"}, "rpd": {"100"}, "models": {"llama3*"}}
+	if code, _ := h.adminForm("/guard/keys/edit", vals, ""); code != 303 {
+		t.Fatalf("edit: %d", code)
+	}
+	if code, _ := h.do("GET", "/api/tags", tok, ""); code != 200 {
+		t.Fatal("same key should work again after raising the limit")
+	}
+	k, _ := h.store.KeyByName("alice")
+	if k.RPD != 100 || len(k.Models) != 1 {
+		t.Fatalf("edited key: %+v", k)
+	}
+	code, page := h.adminForm("/guard/keys/edit", url.Values{"csrf": {h.guard.csrf}, "name": {"ghost"}}, "")
+	if code != 400 || !strings.Contains(page, "no active key") {
+		t.Fatalf("editing a missing key: %d", code)
+	}
+}
+
+func TestExpiredKeyIsRefused(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "temp", ExpiresAt: time.Now().Add(time.Hour)})
+	if code, _ := h.do("GET", "/api/tags", tok, ""); code != 200 {
+		t.Fatal("key should work before it expires")
+	}
+	h.lastUsage() // let the first request finish before changing the clock
+	time.Sleep(20 * time.Millisecond)
+	h.guard.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	code, body := h.do("GET", "/api/tags", tok, "")
+	if code != 401 || !strings.Contains(body, "expired") {
+		t.Fatalf("after expiry: %d %s", code, body)
+	}
+}
+
+func TestParseExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	cases := map[string]time.Time{
+		"":           {},
+		"never":      {},
+		"12h":        now.Add(12 * time.Hour),
+		"7d":         now.AddDate(0, 0, 7),
+		"2w":         now.AddDate(0, 0, 14),
+		"2027-01-31": time.Date(2027, 1, 31, 23, 59, 59, 0, time.UTC),
+	}
+	for in, want := range cases {
+		if got, err := parseExpiry(in, now); err != nil || !got.Equal(want) {
+			t.Errorf("%q: %v %v", in, got, err)
+		}
+	}
+	if _, err := parseExpiry("soon", now); err == nil {
+		t.Error("garbage should fail")
+	}
+}
+
+func TestOldDatabaseIsUpgraded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the v0.1 keys table, without expires_at
+	if _, err := db.Exec(`CREATE TABLE keys (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, prefix TEXT NOT NULL,
+		hash TEXT NOT NULL UNIQUE, rpd INTEGER NOT NULL DEFAULT 0, tpd INTEGER NOT NULL DEFAULT 0, rpm INTEGER NOT NULL DEFAULT 0,
+		models TEXT NOT NULL DEFAULT '', admin INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);
+		INSERT INTO keys (name, prefix, hash, created_at) VALUES ('old', 'og_x', '` + hashToken("og_old") + `', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+	st, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	k, err := st.KeyByToken("og_old")
+	if err != nil || k == nil || !k.ExpiresAt.IsZero() {
+		t.Fatalf("old key after upgrade: %+v %v", k, err)
 	}
 }

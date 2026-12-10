@@ -32,6 +32,8 @@ type dashboardData struct {
 	Keys          []keyView
 	Recent        []UsageRow
 	NewKey        *newKeyView // shown once, right after creating a key
+	Editing       string      // name of the key being edited, if any
+	Saved         string      // name of a key just saved
 	Error         string
 	Form          map[string]string // previous form values after an error
 }
@@ -103,13 +105,28 @@ func (g *Guard) serveDashboard(w http.ResponseWriter, r *http.Request) {
 		g.serveUsageJSON(w, r)
 	case r.URL.Path == "/guard/keys" && r.Method == http.MethodPost:
 		g.dashCreateKey(w, r)
+	case r.URL.Path == "/guard/keys/edit" && r.Method == http.MethodPost:
+		g.dashEditKey(w, r)
 	case r.URL.Path == "/guard/keys/revoke" && r.Method == http.MethodPost:
 		g.dashRevokeKey(w, r)
 	case r.URL.Path == "/guard":
-		d, err := g.dashboardData(r, r.URL.Query().Get("part") == "")
+		q := r.URL.Query()
+		d, err := g.dashboardData(r, q.Get("part") == "")
 		if err != nil {
 			g.dashError(w, err)
 			return
+		}
+		d.Saved = q.Get("saved")
+		if name := q.Get("edit"); name != "" {
+			k, err := g.store.KeyByName(name)
+			if err != nil {
+				g.dashError(w, err)
+				return
+			}
+			if k != nil {
+				d.Editing = k.Name
+				d.Form = keyForm(k)
+			}
 		}
 		g.renderDashboard(w, r, d)
 	default:
@@ -156,15 +173,13 @@ func (g *Guard) checkForm(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (g *Guard) dashCreateKey(w http.ResponseWriter, r *http.Request) {
-	if !g.checkForm(w, r) {
-		return
-	}
+// parseKeyForm reads the create/edit key form. Empty limits mean unlimited.
+func parseKeyForm(r *http.Request, now time.Time) (Key, map[string]string, []string) {
 	form := map[string]string{}
-	for _, f := range []string{"name", "rpd", "tpd", "rpm", "models", "admin"} {
+	for _, f := range []string{"name", "rpd", "tpd", "rpm", "models", "admin", "expires"} {
 		form[f] = strings.TrimSpace(r.PostFormValue(f))
 	}
-	k := Key{Name: form["name"], Admin: form["admin"] != ""}
+	k := Key{Name: form["name"], Admin: form["admin"] != "", Models: splitModels(form["models"])}
 	var errs []string
 	for _, l := range []struct {
 		field, label string
@@ -176,16 +191,23 @@ func (g *Guard) dashCreateKey(w http.ResponseWriter, r *http.Request) {
 		}
 		*l.dst = v
 	}
-	for _, m := range strings.Split(form["models"], ",") {
-		if m = strings.TrimSpace(m); m != "" {
-			k.Models = append(k.Models, m)
-		}
+	t, err := parseExpiry(form["expires"], now)
+	if err != nil {
+		errs = append(errs, "Expires: "+err.Error())
 	}
+	k.ExpiresAt = t
+	return k, form, errs
+}
+
+func (g *Guard) dashCreateKey(w http.ResponseWriter, r *http.Request) {
+	if !g.checkForm(w, r) {
+		return
+	}
+	k, form, errs := parseKeyForm(r, g.now())
 	var token string
 	if len(errs) == 0 {
 		var err error
-		token, err = g.store.CreateKey(k)
-		if err != nil {
+		if token, err = g.store.CreateKey(k); err != nil {
 			errs = append(errs, err.Error())
 		}
 	}
@@ -203,6 +225,30 @@ func (g *Guard) dashCreateKey(w http.ResponseWriter, r *http.Request) {
 	g.renderDashboard(w, r, d)
 }
 
+func (g *Guard) dashEditKey(w http.ResponseWriter, r *http.Request) {
+	if !g.checkForm(w, r) {
+		return
+	}
+	k, form, errs := parseKeyForm(r, g.now())
+	if len(errs) == 0 {
+		if err := g.store.UpdateKey(k); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if len(errs) == 0 {
+		http.Redirect(w, r, "/guard?saved="+url.QueryEscape(k.Name), http.StatusSeeOther)
+		return
+	}
+	d, err := g.dashboardData(r, true)
+	if err != nil {
+		g.dashError(w, err)
+		return
+	}
+	d.Error, d.Form, d.Editing = strings.Join(errs, ". "), form, k.Name
+	w.WriteHeader(http.StatusBadRequest)
+	g.renderDashboard(w, r, d)
+}
+
 func (g *Guard) dashRevokeKey(w http.ResponseWriter, r *http.Request) {
 	if !g.checkForm(w, r) {
 		return
@@ -212,6 +258,24 @@ func (g *Guard) dashRevokeKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/guard", http.StatusSeeOther)
+}
+
+// keyForm turns a key into form values for the edit form.
+func keyForm(k *Key) map[string]string {
+	lim := func(n int64) string {
+		if n == 0 {
+			return ""
+		}
+		return strconv.FormatInt(n, 10)
+	}
+	f := map[string]string{"name": k.Name, "rpd": lim(k.RPD), "tpd": lim(k.TPD), "rpm": lim(k.RPM), "models": strings.Join(k.Models, ", ")}
+	if k.Admin {
+		f["admin"] = "on"
+	}
+	if !k.ExpiresAt.IsZero() {
+		f["expires"] = k.ExpiresAt.UTC().Format("2006-01-02")
+	}
+	return f
 }
 
 // parseLimit accepts "", "500", "1,000", "200k", "1.5m". Empty means unlimited.
@@ -298,6 +362,21 @@ var dashboardTmpl = template.Must(template.New("d").Funcs(template.FuncMap{
 		return p
 	},
 	"bad": func(status int) bool { return status >= 400 },
+	"expiry": func(k *Key) string {
+		if k.ExpiresAt.IsZero() || k.Revoked {
+			return ""
+		}
+		d := time.Until(k.ExpiresAt)
+		switch {
+		case d <= 0:
+			return "expired"
+		case d < time.Hour:
+			return "expires in " + strconv.Itoa(int(d.Minutes())+1) + " min"
+		case d < 48*time.Hour:
+			return "expires in " + strconv.Itoa(int(d.Hours())) + " h"
+		}
+		return "expires in " + strconv.Itoa(int(d.Hours()/24)) + " days"
+	},
 	"ago": func(t time.Time) string {
 		if t.IsZero() {
 			return "never"
@@ -362,20 +441,25 @@ API key: {{.Token}}</pre>
 </div>{{end}}
 
 {{if .Error}}<div class="card" style="border-color:var(--bad)"><span class="bad">{{.Error}}</span></div>{{end}}
+{{if .Saved}}<div class="card" style="border-color:var(--ok)"><span class="ok">Saved changes to “{{.Saved}}”.</span> Apps keep using the same key.</div>{{end}}
 
 <div id="keys">{{template "keys" .}}</div>
 
-<h2>New key</h2>
+<h2 id="keyform">{{if .Editing}}Edit key “{{.Editing}}”{{else}}New key{{end}}</h2>
 <div class="card">
-<form class="grid" method="post" action="/guard/keys">
+<form class="grid" method="post" action="{{if .Editing}}/guard/keys/edit{{else}}/guard/keys{{end}}">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
-<label>Name (person or app)<input type="text" name="name" required placeholder="alice, ci-bot…" value="{{index .Form "name"}}"></label>
+{{if .Editing}}<input type="hidden" name="name" value="{{.Editing}}">
+<label>Name<input type="text" value="{{.Editing}}" disabled></label>
+{{else}}<label>Name (person or app)<input type="text" name="name" required placeholder="alice, ci-bot…" value="{{index .Form "name"}}"></label>{{end}}
 <label>Requests per day<input type="text" name="rpd" placeholder="no limit" value="{{index .Form "rpd"}}"></label>
 <label>Tokens per day<input type="text" name="tpd" placeholder="no limit, or e.g. 200k" value="{{index .Form "tpd"}}"></label>
 <label>Requests per minute<input type="text" name="rpm" placeholder="no limit" value="{{index .Form "rpm"}}"></label>
 <label style="grid-column:span 2">Models<input type="text" name="models" placeholder="all models, or e.g. llama3*, qwen2.5:7b" value="{{index .Form "models"}}"></label>
+<label>Expires<input type="text" name="expires" placeholder="never, or 7d, 2027-01-31" value="{{index .Form "expires"}}"></label>
 <label class="check"><input type="checkbox" name="admin" {{if index .Form "admin"}}checked{{end}}> Admin (may download and delete models)</label>
-<input class="primary" type="submit" value="Create key">
+{{if .Editing}}<span><input class="primary" type="submit" value="Save changes"> <a href="/guard" style="margin-left:8px">Cancel</a></span>
+{{else}}<input class="primary" type="submit" value="Create key">{{end}}
 </form>
 {{if .Installed}}<div class="hint">Installed: {{range .Installed}}<span class="chip">{{.}}</span>{{end}}</div>{{end}}
 <div class="hint">Tokens are the pieces of text a model reads and writes. A token limit stops one person or script from keeping the GPU busy all day; a request limit alone cannot, because one request can be tiny or huge.</div>
@@ -407,14 +491,14 @@ setInterval(function () {
 {{define "keys"}}<h2>Keys</h2>
 <table><tr><th>Name</th><th>Key</th><th>Models</th><th class="num">Requests today</th><th class="num">Tokens today</th><th>Per minute</th><th>Last used</th><th></th></tr>
 {{range .Keys}}<tr{{if .Revoked}} class="muted"{{end}}>
-<td>{{.Name}}{{if .Admin}} <span class="muted">· admin</span>{{end}}{{if .Revoked}} <span class="muted">· revoked</span>{{end}}</td>
+<td>{{.Name}}{{if .Admin}} <span class="muted">· admin</span>{{end}}{{if .Revoked}} <span class="muted">· revoked</span>{{end}}{{with expiry .Key}} <span class="{{if eq . "expired"}}bad{{else}}muted{{end}}">· {{.}}</span>{{end}}</td>
 <td><code>{{.Prefix}}…</code></td>
 <td>{{if .Models}}{{join .Models ", "}}{{else}}<span class="muted">all</span>{{end}}</td>
 <td class="num">{{n .ReqsToday}} / {{limit .RPD}}{{if .RPD}}<div class="bar"><i style="width:{{pct .ReqsToday .RPD}}%"></i></div>{{end}}</td>
 <td class="num">{{n .TokensToday}} / {{limit .TPD}}{{if .TPD}}<div class="bar"><i style="width:{{pct .TokensToday .TPD}}%"></i></div>{{end}}</td>
 <td>{{limit .RPM}}</td>
 <td class="muted">{{ago .LastUsed}}</td>
-<td>{{if not .Revoked}}<form class="revoke" method="post" action="/guard/keys/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="link">Revoke</button></form>{{end}}</td></tr>
+<td style="white-space:nowrap">{{if not .Revoked}}<a href="/guard?edit={{.Name}}#keyform" style="font-size:13px;margin-right:10px">Edit</a><form class="revoke" style="display:inline" method="post" action="/guard/keys/revoke"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="name" value="{{.Name}}"><button class="link">Revoke</button></form>{{end}}</td></tr>
 {{else}}<tr><td colspan="8" class="muted">No keys yet. Create one below.</td></tr>{{end}}
 </table>{{end}}
 

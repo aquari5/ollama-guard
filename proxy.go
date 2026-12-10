@@ -118,6 +118,10 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.reject(w, nil, http.StatusUnauthorized, "invalid_key", "invalid or revoked API key")
 		return
 	}
+	if key.Expired(g.now()) {
+		g.reject(w, key, http.StatusUnauthorized, "expired_key", "this API key expired on "+key.ExpiresAt.UTC().Format("2006-01-02 15:04")+" UTC")
+		return
+	}
 	if isManagementCall(r) && !key.Admin {
 		g.reject(w, key, http.StatusForbidden, "admin_only", "model management (pull, push, create, copy, delete) needs an admin key")
 		return
