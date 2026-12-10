@@ -20,7 +20,7 @@ const serviceLabel = "io.github.aquari5.ollama-guard"
 // serviceFlags are the serve flags a background service may carry. The
 // dashboard password is deliberately not one of them: it would sit in a
 // plain-text service file. Use reset-password instead.
-var serviceFlags = []string{"listen", "upstream", "keep-days", "domain", "email", "tls-cert", "tls-key"}
+var serviceFlags = []string{"listen", "upstream", "keep-days", "domain", "email", "tls-cert", "tls-key", "acme-directory", "acme-ca"}
 
 func cmdInstallService(args []string) error {
 	fs := flag.NewFlagSet("install-service", flag.ExitOnError)

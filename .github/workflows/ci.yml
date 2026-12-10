@@ -89,3 +89,26 @@ jobs:
           test "$(docker logs og 2>&1 | grep -c 'Admin API key')" = 1
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21435/api/tags -H "Authorization: Bearer $KEY")" = 502
           docker compose -f docker-compose.yml config > /dev/null
+
+  acme:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: get a certificate from Pebble (Let's Encrypt's test ACME server)
+        run: |
+          CGO_ENABLED=0 go build -o ollama-guard .
+          docker run -d --name pebble -p 14000:14000 -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_VA_NOSLEEP=1 ghcr.io/letsencrypt/pebble:latest
+          curl -fsSL -o pebble-ca.pem https://raw.githubusercontent.com/letsencrypt/pebble/main/test/certs/pebble.minica.pem
+          echo "127.0.0.1 guard.test" | sudo tee -a /etc/hosts
+          for i in $(seq 30); do curl -s --cacert pebble-ca.pem https://localhost:14000/dir > /dev/null && break; sleep 0.5; done
+          OLLAMA_GUARD_DB=$RUNNER_TEMP/g.db ./ollama-guard serve --listen :8443 --domain guard.test \
+            --acme-directory https://localhost:14000/dir --acme-ca pebble-ca.pem > guard.log 2>&1 &
+          sleep 1
+          curl -sk --max-time 60 https://guard.test:8443/healthz
+          echo | openssl s_client -connect guard.test:8443 -servername guard.test 2>/dev/null | openssl x509 -noout -issuer -subject | tee cert.txt
+          grep -q "Pebble" cert.txt
+          grep -q "guard.test" cert.txt || openssl s_client -connect guard.test:8443 -servername guard.test </dev/null 2>/dev/null | openssl x509 -noout -ext subjectAltName | grep -q guard.test
+          cat guard.log

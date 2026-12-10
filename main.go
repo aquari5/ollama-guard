@@ -200,10 +200,13 @@ func cmdServe(args []string) error {
 	email := fs.String("email", os.Getenv("OLLAMA_GUARD_EMAIL"), "optional contact email for Let's Encrypt expiry notices")
 	certFile := fs.String("tls-cert", "", "serve HTTPS with this certificate file (PEM)")
 	keyFile := fs.String("tls-key", "", "private key for --tls-cert (PEM)")
+	acmeDir := fs.String("acme-directory", os.Getenv("OLLAMA_GUARD_ACME_DIRECTORY"), "ACME server for --domain instead of Let's Encrypt (e.g. a company CA)")
+	acmeCA := fs.String("acme-ca", os.Getenv("OLLAMA_GUARD_ACME_CA"), "PEM file with root certificates to trust for --acme-directory")
 	fs.Parse(args)
 	listenSet := false
 	fs.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
-	tlsOpt := tlsOptions{Domains: splitDomains(*domain), Email: *email, CertDir: defaultCertDir(), CertFile: *certFile, KeyFile: *keyFile}
+	tlsOpt := tlsOptions{Domains: splitDomains(*domain), Email: *email, CertDir: defaultCertDir(), CertFile: *certFile, KeyFile: *keyFile,
+		ACMEDirectory: *acmeDir, ACMECA: *acmeCA}
 	if len(tlsOpt.Domains) > 0 && !listenSet && os.Getenv("OLLAMA_GUARD_LISTEN") == "" {
 		*listen = ":443"
 	}
