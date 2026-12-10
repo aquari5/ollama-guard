@@ -1,0 +1,272 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// Key is one API key. The plain token is shown once at creation; only its
+// SHA-256 hash is stored.
+type Key struct {
+	ID        int64
+	Name      string
+	Prefix    string
+	RPD       int64    // requests per day, 0 = unlimited
+	TPD       int64    // tokens per day (prompt + completion), 0 = unlimited
+	RPM       int64    // requests per minute, 0 = unlimited
+	Models    []string // allowed model patterns ("*" wildcard), empty = all
+	Admin     bool     // may pull/push/create/copy/delete models
+	Revoked   bool
+	CreatedAt time.Time
+}
+
+// AllowsModel reports whether the key may use the named model.
+// "llama3.2" also matches a pattern written for "llama3.2:latest" and back.
+func (k *Key) AllowsModel(model string) bool {
+	if len(k.Models) == 0 {
+		return true
+	}
+	candidates := []string{model}
+	if strings.HasSuffix(model, ":latest") {
+		candidates = append(candidates, strings.TrimSuffix(model, ":latest"))
+	} else if !strings.Contains(model, ":") {
+		candidates = append(candidates, model+":latest")
+	}
+	for _, p := range k.Models {
+		for _, c := range candidates {
+			if wildcardMatch(p, c) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// wildcardMatch matches s against a pattern where '*' stands for any run of
+// characters (including '/' and ':'). Everything else is literal.
+func wildcardMatch(pattern, s string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == s
+	}
+	if !strings.HasPrefix(s, parts[0]) {
+		return false
+	}
+	s = s[len(parts[0]):]
+	for _, mid := range parts[1 : len(parts)-1] {
+		i := strings.Index(s, mid)
+		if i < 0 {
+			return false
+		}
+		s = s[i+len(mid):]
+	}
+	return strings.HasSuffix(s, parts[len(parts)-1])
+}
+
+type UsageRow struct {
+	TS               time.Time
+	KeyID            int64
+	KeyName          string
+	Method           string
+	Path             string
+	Model            string
+	Status           int
+	PromptTokens     int64
+	CompletionTokens int64
+	DurationMS       int64
+}
+
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS keys (
+	id         INTEGER PRIMARY KEY,
+	name       TEXT NOT NULL UNIQUE,
+	prefix     TEXT NOT NULL,
+	hash       TEXT NOT NULL UNIQUE,
+	rpd        INTEGER NOT NULL DEFAULT 0,
+	tpd        INTEGER NOT NULL DEFAULT 0,
+	rpm        INTEGER NOT NULL DEFAULT 0,
+	models     TEXT NOT NULL DEFAULT '',
+	admin      INTEGER NOT NULL DEFAULT 0,
+	revoked    INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage (
+	id                INTEGER PRIMARY KEY,
+	ts                INTEGER NOT NULL,
+	key_id            INTEGER NOT NULL,
+	method            TEXT NOT NULL,
+	path              TEXT NOT NULL,
+	model             TEXT NOT NULL,
+	status            INTEGER NOT NULL,
+	prompt_tokens     INTEGER NOT NULL,
+	completion_tokens INTEGER NOT NULL,
+	duration_ms       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
+`
+
+func OpenStore(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("init database %s: %w", path, err)
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func hashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+var ErrKeyExists = errors.New("a key with this name already exists")
+
+// CreateKey stores a new key and returns the plain token (shown only once).
+func (s *Store) CreateKey(k Key) (string, error) {
+	raw := make([]byte, 20)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	token := "og_" + hex.EncodeToString(raw)
+	_, err := s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		k.Name, token[:9], hashToken(token), k.RPD, k.TPD, k.RPM,
+		strings.Join(k.Models, ","), boolInt(k.Admin), time.Now().Unix())
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return "", ErrKeyExists
+		}
+		return "", err
+	}
+	return token, nil
+}
+
+const keyCols = `id, name, prefix, rpd, tpd, rpm, models, admin, revoked, created_at`
+
+func scanKey(sc interface{ Scan(...any) error }) (*Key, error) {
+	var k Key
+	var models string
+	var admin, revoked int
+	var created int64
+	if err := sc.Scan(&k.ID, &k.Name, &k.Prefix, &k.RPD, &k.TPD, &k.RPM, &models, &admin, &revoked, &created); err != nil {
+		return nil, err
+	}
+	if models != "" {
+		for _, m := range strings.Split(models, ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				k.Models = append(k.Models, m)
+			}
+		}
+	}
+	k.Admin, k.Revoked = admin == 1, revoked == 1
+	k.CreatedAt = time.Unix(created, 0)
+	return &k, nil
+}
+
+// KeyByToken returns the key for a plain token, or nil if unknown.
+func (s *Store) KeyByToken(token string) (*Key, error) {
+	k, err := scanKey(s.db.QueryRow(`SELECT `+keyCols+` FROM keys WHERE hash = ?`, hashToken(token)))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return k, err
+}
+
+func (s *Store) ListKeys() ([]*Key, error) {
+	rows, err := s.db.Query(`SELECT ` + keyCols + ` FROM keys ORDER BY revoked, name`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Key
+	for rows.Next() {
+		k, err := scanKey(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CountActiveKeys() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM keys WHERE revoked = 0`).Scan(&n)
+	return n, err
+}
+
+func (s *Store) RevokeKey(name string) error {
+	res, err := s.db.Exec(`UPDATE keys SET revoked = 1 WHERE name = ?`, name)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("no key named %q", name)
+	}
+	return nil
+}
+
+// UsageSince returns the number of requests and tokens a key used since t.
+func (s *Store) UsageSince(keyID int64, t time.Time) (reqs, tokens int64, err error) {
+	err = s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(prompt_tokens + completion_tokens), 0)
+		FROM usage WHERE key_id = ? AND ts >= ?`, keyID, t.UnixMilli()).Scan(&reqs, &tokens)
+	return
+}
+
+func (s *Store) LogUsage(u UsageRow) error {
+	_, err := s.db.Exec(`INSERT INTO usage (ts, key_id, method, path, model, status, prompt_tokens, completion_tokens, duration_ms)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		u.TS.UnixMilli(), u.KeyID, u.Method, u.Path, u.Model, u.Status, u.PromptTokens, u.CompletionTokens, u.DurationMS)
+	return err
+}
+
+func (s *Store) RecentUsage(limit int) ([]UsageRow, error) {
+	rows, err := s.db.Query(`SELECT u.ts, u.key_id, COALESCE(k.name, '?'), u.method, u.path, u.model, u.status,
+		u.prompt_tokens, u.completion_tokens, u.duration_ms
+		FROM usage u LEFT JOIN keys k ON k.id = u.key_id ORDER BY u.id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []UsageRow
+	for rows.Next() {
+		var u UsageRow
+		var ts int64
+		if err := rows.Scan(&ts, &u.KeyID, &u.KeyName, &u.Method, &u.Path, &u.Model, &u.Status,
+			&u.PromptTokens, &u.CompletionTokens, &u.DurationMS); err != nil {
+			return nil, err
+		}
+		u.TS = time.UnixMilli(ts)
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// dayStart is the start of the current quota day (UTC midnight).
+func dayStart(now time.Time) time.Time {
+	y, m, d := now.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}

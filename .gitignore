@@ -1,0 +1,4 @@
+ollama-guard
+*.db
+*.db-*
+dist/
