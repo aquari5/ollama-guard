@@ -8,11 +8,13 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -146,5 +148,71 @@ func TestDailyUsageFillsGaps(t *testing.T) {
 	d, err := st.DailyUsage(now, 14)
 	if err != nil || len(d) != 14 || d[13].Tokens != 2 || d[11].Tokens != 15 || d[12].Requests != 0 {
 		t.Fatalf("%v %+v", err, d)
+	}
+}
+
+func TestDayCountersMatchTheLog(t *testing.T) {
+	st, err := OpenStore(filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 10, 23, 59, 0, 0, time.UTC)
+	st.LogUsage(UsageRow{TS: now.Add(-time.Hour), KeyID: 7, Method: "GET", Path: "/", PromptTokens: 10})
+	c := newDayCounters(st)
+	if r, tk, _ := c.Today(7, now); r != 1 || tk != 10 {
+		t.Fatalf("loaded from log: %d %d", r, tk)
+	}
+	if code, _ := c.Reserve(7, now, 2, 0); code != "" {
+		t.Fatal("second request of 2 should pass")
+	}
+	if code, _ := c.Reserve(7, now, 2, 0); code != "daily_requests" {
+		t.Fatalf("third request of 2: %q", code)
+	}
+	c.AddTokens(7, now, 5)
+	if r, tk, _ := c.Today(7, now); r != 2 || tk != 15 {
+		t.Fatalf("after reserve+tokens: %d %d", r, tk)
+	}
+	if code, _ := c.Reserve(7, now, 0, 15); code != "daily_tokens" {
+		t.Fatalf("token limit: %q", code)
+	}
+	tomorrow := now.Add(2 * time.Minute)
+	if r, tk, _ := c.Today(7, tomorrow); r != 0 || tk != 0 {
+		t.Fatalf("new day should start at zero: %d %d", r, tk)
+	}
+	c.AddTokens(7, now, 100) // a request that began yesterday does not count today
+	if _, tk, _ := c.Today(7, tomorrow); tk != 0 {
+		t.Fatal("yesterday's tokens counted today")
+	}
+}
+
+func TestDailyLimitHoldsUnderParallelRequests(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "burst", RPD: 10})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok := 0
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			req, _ := http.NewRequest("POST", h.srv.URL+"/api/chat", strings.NewReader(`{"model":"llama3.2"}`))
+			req.Header.Set("Authorization", "Bearer "+tok)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				mu.Lock()
+				ok++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if ok != 10 {
+		t.Fatalf("limit 10, %d requests got through", ok)
 	}
 }

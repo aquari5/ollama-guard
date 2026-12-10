@@ -29,6 +29,7 @@ type Guard struct {
 	limiter   *rpmLimiter
 	logins    *loginThrottle
 	flash     *flashStore
+	counters  *dayCounters
 	now       func() time.Time
 }
 
@@ -63,6 +64,7 @@ func NewGuard(st *Store, upstream, adminHash string) (*Guard, error) {
 		limiter:   &rpmLimiter{hits: map[int64][]time.Time{}},
 		logins:    &loginThrottle{fails: map[string][]time.Time{}},
 		flash:     &flashStore{items: map[string]flashItem{}},
+		counters:  newDayCounters(st),
 		now:       time.Now,
 	}
 	g.proxy = &httputil.ReverseProxy{
@@ -149,28 +151,28 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := g.now()
+	if key.RPM > 0 && !g.limiter.Allow(key.ID, key.RPM, now) {
+		w.Header().Set("Retry-After", "60")
+		g.reject(w, key, http.StatusTooManyRequests, "rate_limit", fmt.Sprintf("rate limit: %d requests per minute", key.RPM))
+		return
+	}
 	if key.RPD > 0 || key.TPD > 0 {
-		reqs, tokens, err := g.store.UsageSince(key.ID, dayStart(now))
+		code, err := g.counters.Reserve(key.ID, now, key.RPD, key.TPD)
 		if err != nil {
 			log.Printf("usage lookup: %v", err)
 			g.reject(w, key, http.StatusInternalServerError, "internal", "internal error")
 			return
 		}
-		if key.RPD > 0 && reqs >= key.RPD {
+		switch code {
+		case "daily_requests":
 			w.Header().Set("Retry-After", secondsUntilReset(now))
-			g.reject(w, key, http.StatusTooManyRequests, "daily_requests", fmt.Sprintf("daily request limit reached (%d); resets at 00:00 UTC", key.RPD))
+			g.reject(w, key, http.StatusTooManyRequests, code, fmt.Sprintf("daily request limit reached (%d); resets at 00:00 UTC", key.RPD))
+			return
+		case "daily_tokens":
+			w.Header().Set("Retry-After", secondsUntilReset(now))
+			g.reject(w, key, http.StatusTooManyRequests, code, fmt.Sprintf("daily token limit reached (%d); resets at 00:00 UTC", key.TPD))
 			return
 		}
-		if key.TPD > 0 && tokens >= key.TPD {
-			w.Header().Set("Retry-After", secondsUntilReset(now))
-			g.reject(w, key, http.StatusTooManyRequests, "daily_tokens", fmt.Sprintf("daily token limit reached (%d); resets at 00:00 UTC", key.TPD))
-			return
-		}
-	}
-	if key.RPM > 0 && !g.limiter.Allow(key.ID, key.RPM, now) {
-		w.Header().Set("Retry-After", "60")
-		g.reject(w, key, http.StatusTooManyRequests, "rate_limit", fmt.Sprintf("rate limit: %d requests per minute", key.RPM))
-		return
 	}
 
 	info := &reqInfo{key: key, model: model, method: r.Method, path: r.URL.Path, start: now, stripUsage: stripUsage}
@@ -357,6 +359,7 @@ func (g *Guard) record(info *reqInfo, status int, u tokenUsage) {
 	}); err != nil {
 		log.Printf("usage log: %v", err)
 	}
+	g.counters.AddTokens(info.key.ID, info.start, u.Prompt+u.Completion)
 	g.metrics.Observe(info.key.Name, info.model, status, u, dur)
 }
 
