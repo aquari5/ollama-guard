@@ -1,52 +1,61 @@
 # ollama-guard
 
-**API keys, quotas and usage stats for Ollama, in one binary.**
+**API keys, quotas and usage stats for Ollama. One binary, zero config.**
 
-Ollama has no authentication. If it listens on anything other than localhost (`OLLAMA_HOST=0.0.0.0`, a cloud VM, a forwarded port), anyone who finds the port can run your models on your GPU, and also pull or **delete** models. Scanners look for port 11434 all day.
+Ollama has no authentication. If it listens on anything other than localhost (`OLLAMA_HOST=0.0.0.0`, a cloud VM, a forwarded port), anyone who finds port 11434 can run your models on your GPU, and also download or **delete** models. Scanners look for that port all day.
 
 ollama-guard sits in front of Ollama:
 
 ```
-your apps / teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:11434
-        (API key)          keys · limits · stats
+apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:11434
+     (API key)        keys · limits · stats
 ```
 
-- **A key per person or app**: `Authorization: Bearer og_…`. Works with Ollama clients and the OpenAI SDK.
-- **Limits per key**: requests per day, tokens per day, requests per minute.
-- **Model allowlists**: `--models "llama3*,qwen2.5:7b"`.
-- **Model management is admin-only**: pull, push, create, copy and delete need an admin key.
-- **Usage you can see**: a live dashboard at `/guard`, Prometheus metrics at `/metrics`, and every request in SQLite.
-- **`doctor`**: tells you whether your Ollama is reachable from your network right now.
-- Streaming passes straight through. Token counts are read from Ollama's own responses.
+- **A key per person or app.** Works with Ollama clients, the OpenAI SDK and Open WebUI.
+- **Limits per key:** requests per day, tokens per day, requests per minute.
+- **Model allowlists.** A key can be limited to `llama3*`, and its model list only shows those models.
+- **Downloading and deleting models needs an admin key.**
+- **A dashboard** to create and revoke keys and see who uses what, plus **Prometheus metrics**.
+- **`doctor`** tells you whether your Ollama is reachable from your network right now.
+- Streaming passes straight through, and token counts come from Ollama's own responses.
 
-## Check yourself first
-
-```console
-$ ollama-guard doctor
-  ✓  Ollama 0.13.0 is running at http://127.0.0.1:11434
-  ✗  PUBLIC address 203.0.113.7:11434 answers as Ollama: anyone on the internet can use (and delete) your models, no password needed
-```
-
-The exit code is 1 if Ollama answers on a non-loopback address, so you can use it in scripts.
-
-## Quick start
+## Start in 30 seconds
 
 ```sh
-go install github.com/aquari5/ollama-guard@latest   # needs Go 1.26+; release binaries coming soon
-
-# 1. Keep Ollama on localhost
-OLLAMA_HOST=127.0.0.1:11434 ollama serve
-
-# 2. Create keys
-ollama-guard keys create alice --rpd 500 --tpd 200000
-ollama-guard keys create ci-bot --rpm 30 --models "qwen2.5-coder*"
-ollama-guard keys create me --admin
-
-# 3. Run the guard where others can reach it
-ollama-guard serve --listen 0.0.0.0:11435 --admin-password "$(openssl rand -hex 12)"
+curl -fsSL https://raw.githubusercontent.com/aquari5/ollama-guard/main/install.sh | sh
+ollama-guard
 ```
 
-Use it:
+The first start sets everything up and prints what you need, once:
+
+```
+  ollama-guard is ready. Save these now, they are shown only once:
+
+    Dashboard        http://localhost:11435/guard
+    Login            admin / c3e7-s445-qp3e
+    Admin API key    og_7833d8fd688867249d205fb4b7835d0f333dc343
+
+  Try it:   curl http://localhost:11435/api/tags -H "Authorization: Bearer og_7833…"
+  Then give each person or app its own key in the dashboard.
+```
+
+Open the dashboard, create a key for each person or app, and copy the ready-made snippet. That is the whole setup.
+
+ollama-guard also warns you at startup if Ollama itself is still reachable from the network, because then people could skip the guard. To fix that, run Ollama with `OLLAMA_HOST=127.0.0.1:11434`. That is already the default for the Ollama desktop app.
+
+**Windows:** download the zip from [Releases](https://github.com/aquari5/ollama-guard/releases). **Go users:** `go install github.com/aquari5/ollama-guard@latest`.
+
+### With Docker
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/aquari5/ollama-guard/main/docker-compose.yml
+docker compose up -d
+docker compose logs guard        # your admin key and dashboard login
+```
+
+This runs Ollama with no published port, so the only way in is through the guard on `:11435`.
+
+## Connect your apps
 
 ```sh
 curl http://your-host:11435/api/chat -H "Authorization: Bearer og_…" \
@@ -61,7 +70,23 @@ import ollama
 client = ollama.Client(host="http://your-host:11435", headers={"Authorization": "Bearer og_…"})
 ```
 
-## What a refused request looks like
+**Open WebUI**, LibreChat, Continue and similar tools: add an OpenAI-compatible connection with URL `http://your-host:11435/v1` and your key.
+
+## Is my Ollama exposed?
+
+```console
+$ ollama-guard doctor
+  ✓  Ollama 0.13.0 is running at http://127.0.0.1:11434
+  ✗  PUBLIC address 203.0.113.7:11434 answers as Ollama: anyone on the internet can use (and delete) your models, no password needed
+```
+
+The exit code is 1 if Ollama answers on any non-loopback address, so you can use it in scripts and CI.
+
+## Why limit tokens?
+
+Tokens are the pieces of text a model reads and writes, and they are what keeps your GPU busy. One request can be "hi" or "summarise this 200-page PDF", so a request limit alone cannot stop one person or a runaway script from taking the machine all day. A daily token limit can. All limits are optional, and keys have no limits by default.
+
+## When a request is refused
 
 ```json
 {"error": "daily token limit reached (200000); resets at 00:00 UTC", "code": "daily_tokens"}
@@ -73,37 +98,46 @@ client = ollama.Client(host="http://your-host:11435", headers={"Authorization": 
 | `admin_only` | 403 | pull/push/create/copy/delete with a non-admin key |
 | `model_not_allowed` | 403 | the model is not on the key's allowlist |
 | `daily_requests` / `daily_tokens` / `rate_limit` | 429 | over a limit |
-| `upstream_unreachable` | 502 | Ollama is down |
+| `upstream_unreachable` | 502 | Ollama is not running |
 
-## Commands
+## Command line
+
+Everything in the dashboard also works from a terminal:
 
 ```
-ollama-guard serve   [--listen :11435] [--upstream http://127.0.0.1:11434] [--admin-password PASS]
-ollama-guard keys create NAME [--rpd N] [--tpd N] [--rpm N] [--models "llama3*,qwen2.5:7b"] [--admin]
+ollama-guard                         start (same as "serve")
+ollama-guard keys create alice --rpd 500 --tpd 200k --models "llama3*"
 ollama-guard keys list
-ollama-guard keys revoke NAME
-ollama-guard doctor  [--upstream http://127.0.0.1:11434]
+ollama-guard keys revoke alice
+ollama-guard reset-password          new dashboard password
+ollama-guard doctor
 ```
 
-Environment variables: `OLLAMA_GUARD_DB`, `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`. By default the database lives in your user config directory (`~/Library/Application Support/ollama-guard/guard.db` on macOS, `~/.config/ollama-guard/guard.db` on Linux). Keys are stored as SHA-256 hashes, and the plain key is shown once.
+`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_DB`.
+
+Data lives in one SQLite file in your user config directory (`~/Library/Application Support/ollama-guard/` on macOS, `~/.config/ollama-guard/` on Linux). Keys and the password are stored only as SHA-256 hashes.
 
 ## Prometheus
 
 ```yaml
 scrape_configs:
   - job_name: ollama-guard
-    basic_auth: { username: admin, password: <admin password> }
+    basic_auth: { username: admin, password: <dashboard password> }
     static_configs: [{ targets: ["your-host:11435"] }]
 ```
 
 Metrics: `ollama_guard_requests_total{key,model,status}`, `ollama_guard_tokens_total{key,model,type}`, `ollama_guard_request_duration_seconds`, `ollama_guard_rejected_total{key,reason}`.
 
-## Limits and honest notes
+## Good to know
 
-- Daily limits are checked when a request starts, so a long answer can take a key slightly over its token limit.
-- Per-minute counters live in memory and reset on restart. Daily usage is in SQLite and survives restarts.
-- Serve over HTTPS (Caddy, nginx, a tunnel) if keys travel over the internet. ollama-guard speaks plain HTTP.
-- Need SSO, many providers, or cost tracking for hosted APIs? [LiteLLM](https://github.com/BerriAI/litellm) does much more. ollama-guard is for people who want one small binary in front of Ollama.
+- Daily limits are checked when a request starts, so one long answer can take a key slightly over its token limit.
+- Per-minute counters live in memory, while daily usage is stored in SQLite and survives restarts.
+- ollama-guard speaks plain HTTP. If keys travel over the internet, put HTTPS in front (Caddy, nginx, Cloudflare Tunnel, Tailscale).
+- Need SSO, many providers or cost tracking for hosted APIs? [LiteLLM](https://github.com/BerriAI/litellm) does much more. ollama-guard is for people who want one small thing in front of Ollama that just works.
+
+## Using it at work?
+
+We are planning a Team edition: login with Google or Microsoft, one gateway for several Ollama servers, audit-log export, alerts and team budgets. [Tell us what you need](https://github.com/aquari5/ollama-guard/issues/new?template=team.yml); it decides what gets built first. The core stays free and MIT-licensed.
 
 ## License
 

@@ -13,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,13 +21,14 @@ import (
 
 // Guard is the HTTP handler that sits in front of Ollama.
 type Guard struct {
-	store         *Store
-	upstream      *url.URL
-	proxy         *httputil.ReverseProxy
-	adminPassword string
-	metrics       *Metrics
-	limiter       *rpmLimiter
-	now           func() time.Time
+	store     *Store
+	upstream  *url.URL
+	proxy     *httputil.ReverseProxy
+	adminHash string // SHA-256 of the dashboard password; empty disables the dashboard
+	csrf      string
+	metrics   *Metrics
+	limiter   *rpmLimiter
+	now       func() time.Time
 }
 
 type reqInfo struct {
@@ -39,18 +41,25 @@ type reqInfo struct {
 
 type ctxKey struct{}
 
-func NewGuard(st *Store, upstream, adminPassword string) (*Guard, error) {
+// NewGuard builds the handler. adminHash is hashToken(password) for the
+// dashboard and /metrics (user "admin"); empty disables both.
+func NewGuard(st *Store, upstream, adminHash string) (*Guard, error) {
 	u, err := url.Parse(upstream)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("invalid upstream URL %q (want e.g. http://127.0.0.1:11434)", upstream)
 	}
+	csrf, err := randomSecret(16)
+	if err != nil {
+		return nil, err
+	}
 	g := &Guard{
-		store:         st,
-		upstream:      u,
-		adminPassword: adminPassword,
-		metrics:       NewMetrics(),
-		limiter:       &rpmLimiter{hits: map[int64][]time.Time{}},
-		now:           time.Now,
+		store:     st,
+		upstream:  u,
+		adminHash: adminHash,
+		csrf:      csrf,
+		metrics:   NewMetrics(),
+		limiter:   &rpmLimiter{hits: map[int64][]time.Time{}},
+		now:       time.Now,
 	}
 	g.proxy = &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -205,8 +214,70 @@ func (g *Guard) modifyResponse(resp *http.Response) error {
 	if info == nil {
 		return nil
 	}
+	if len(info.key.Models) > 0 && resp.StatusCode == http.StatusOK &&
+		(info.path == "/api/tags" || info.path == "/api/ps" || info.path == "/v1/models") {
+		if err := filterModelList(resp, info.key); err != nil {
+			log.Printf("filter model list: %v", err)
+		}
+	}
 	status := resp.StatusCode
 	resp.Body = newUsageBody(resp.Body, func(u tokenUsage) { g.record(info, status, u) })
+	return nil
+}
+
+// filterModelList hides models a key may not use from Ollama's model lists
+// (/api/tags, /api/ps) and the OpenAI-style /v1/models, so apps such as
+// Open WebUI only offer what will actually work.
+func filterModelList(resp *http.Response, k *Key) error {
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	resp.Body.Close()
+	out := data
+	defer func() {
+		resp.Body = io.NopCloser(bytes.NewReader(out))
+		resp.ContentLength = int64(len(out))
+		resp.Header.Set("Content-Length", strconv.Itoa(len(out)))
+	}()
+	if err != nil {
+		return err
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(data, &doc) != nil {
+		return nil
+	}
+	changed := false
+	for _, field := range []string{"models", "data"} {
+		raw, ok := doc[field]
+		if !ok {
+			continue
+		}
+		var items []map[string]json.RawMessage
+		if json.Unmarshal(raw, &items) != nil {
+			continue
+		}
+		kept := make([]map[string]json.RawMessage, 0, len(items))
+		for _, it := range items {
+			name := ""
+			for _, f := range []string{"name", "model", "id"} {
+				var s string
+				if v, ok := it[f]; ok && json.Unmarshal(v, &s) == nil && s != "" {
+					name = s
+					break
+				}
+			}
+			if name == "" || k.AllowsModel(name) {
+				kept = append(kept, it)
+			}
+		}
+		if doc[field], err = json.Marshal(kept); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if changed {
+		if b, err := json.Marshal(doc); err == nil {
+			out = b
+		}
+	}
 	return nil
 }
 
@@ -254,12 +325,16 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func (g *Guard) requireAdmin(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
-	if g.adminPassword == "" {
-		http.Error(w, "dashboard disabled: start ollama-guard with --admin-password (or OLLAMA_GUARD_ADMIN_PASSWORD)", http.StatusNotFound)
+	hash := g.adminHash
+	if hash == "" {
+		hash, _ = g.store.Setting(settingAdminHash)
+	}
+	if hash == "" {
+		http.Error(w, "dashboard disabled: run 'ollama-guard reset-password' to set a password", http.StatusNotFound)
 		return
 	}
 	user, pass, ok := r.BasicAuth()
-	if !ok || user != "admin" || subtle.ConstantTimeCompare([]byte(pass), []byte(g.adminPassword)) != 1 {
+	if !ok || user != "admin" || subtle.ConstantTimeCompare([]byte(hashToken(pass)), []byte(hash)) != 1 {
 		w.Header().Set("WWW-Authenticate", `Basic realm="ollama-guard"`)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return

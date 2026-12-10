@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -33,7 +34,9 @@ func (f *fakeOllama) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/version":
 		io.WriteString(w, `{"version":"0.13.0"}`)
 	case "/api/tags":
-		io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+		io.WriteString(w, `{"models":[{"name":"llama3.2:latest","model":"llama3.2:latest"},{"name":"qwen2.5:7b","model":"qwen2.5:7b"}]}`)
+	case "/v1/models":
+		io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2:latest","object":"model"},{"id":"qwen2.5:7b","object":"model"}]}`)
 	case "/api/chat":
 		var req struct {
 			Model  string `json:"model"`
@@ -81,7 +84,7 @@ func newHarness(t *testing.T) *harness {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	g, err := NewGuard(st, up.URL, "s3cret")
+	g, err := NewGuard(st, up.URL, hashToken("s3cret"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,5 +428,135 @@ func TestFmtInt(t *testing.T) {
 		if got := fmtInt(n); got != want {
 			t.Errorf("%d: %s", n, got)
 		}
+	}
+}
+
+func TestModelListsAreFiltered(t *testing.T) {
+	h := newHarness(t)
+	limited := h.key(Key{Name: "kid", Models: []string{"llama3*"}})
+	open := h.key(Key{Name: "dad"})
+	_, body := h.do("GET", "/api/tags", limited, "")
+	if !strings.Contains(body, "llama3.2") || strings.Contains(body, "qwen") {
+		t.Fatalf("/api/tags for limited key: %s", body)
+	}
+	_, body = h.do("GET", "/v1/models", limited, "")
+	if !strings.Contains(body, "llama3.2") || strings.Contains(body, "qwen") || !strings.Contains(body, `"object":"list"`) {
+		t.Fatalf("/v1/models for limited key: %s", body)
+	}
+	if _, body = h.do("GET", "/api/tags", open, ""); !strings.Contains(body, "qwen") {
+		t.Fatalf("unrestricted key should see all models: %s", body)
+	}
+}
+
+func TestBootstrapCreatesAdminKeyAndPasswordOnce(t *testing.T) {
+	st, err := OpenStore(filepath.Join(t.TempDir(), "g.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	fr, err := bootstrap(st, "")
+	if err != nil || !strings.HasPrefix(fr.AdminKey, "og_") || len(fr.Password) != 14 {
+		t.Fatalf("first run: %+v %v", fr, err)
+	}
+	k, _ := st.KeyByToken(fr.AdminKey)
+	if k == nil || !k.Admin {
+		t.Fatal("first key should be an admin key")
+	}
+	if h, _ := st.Setting(settingAdminHash); h != hashToken(fr.Password) {
+		t.Fatal("password hash not stored")
+	}
+	again, err := bootstrap(st, "")
+	if err != nil || again.AdminKey != "" || again.Password != "" {
+		t.Fatalf("second run must not create secrets: %+v", again)
+	}
+	st.RevokeKey("admin")
+	if again, _ = bootstrap(st, ""); again.AdminKey != "" {
+		t.Fatal("revoking every key must not silently mint a new admin key")
+	}
+}
+
+func TestDashboardUsesStoredPassword(t *testing.T) {
+	h := newHarness(t)
+	h.guard.adminHash = "" // fall back to the password stored by bootstrap/reset-password
+	h.store.SetSetting(settingAdminHash, hashToken("from-db"))
+	req, _ := http.NewRequest("GET", h.srv.URL+"/guard", nil)
+	req.SetBasicAuth("admin", "from-db")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("stored password: %d", resp.StatusCode)
+	}
+}
+
+func (h *harness) adminForm(path string, vals url.Values, origin string) (int, string) {
+	h.t.Helper()
+	req, _ := http.NewRequest("POST", h.srv.URL+path, strings.NewReader(vals.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.SetBasicAuth("admin", "s3cret")
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
+}
+
+func TestDashboardCreatesAndRevokesKeys(t *testing.T) {
+	h := newHarness(t)
+	vals := url.Values{"csrf": {h.guard.csrf}, "name": {"alice"}, "rpd": {"1,000"}, "tpd": {"200k"}, "models": {"llama3*, qwen2.5:7b"}}
+	code, page := h.adminForm("/guard/keys", vals, "")
+	if code != 200 || !strings.Contains(page, "Copy it now") {
+		t.Fatalf("create: %d", code)
+	}
+	i := strings.Index(page, `id="tok">`)
+	token := page[i+len(`id="tok">`) : i+len(`id="tok">`)+43]
+	k, _ := h.store.KeyByToken(token)
+	if k == nil || k.RPD != 1000 || k.TPD != 200000 || len(k.Models) != 2 || k.Admin {
+		t.Fatalf("created key: %+v (token %q)", k, token)
+	}
+	if code, _ := h.do("GET", "/api/tags", token, ""); code != 200 {
+		t.Fatal("new key should work right away")
+	}
+	if code, _ := h.adminForm("/guard/keys/revoke", url.Values{"csrf": {h.guard.csrf}, "name": {"alice"}}, ""); code != 303 {
+		t.Fatalf("revoke: %d", code)
+	}
+	if code, _ := h.do("GET", "/api/tags", token, ""); code != 401 {
+		t.Fatal("revoked key should stop working")
+	}
+}
+
+func TestDashboardFormsRejectCSRF(t *testing.T) {
+	h := newHarness(t)
+	if code, _ := h.adminForm("/guard/keys", url.Values{"name": {"evil"}}, ""); code != 403 {
+		t.Fatalf("missing csrf token: %d", code)
+	}
+	if code, _ := h.adminForm("/guard/keys", url.Values{"csrf": {h.guard.csrf}, "name": {"evil"}}, "https://evil.example"); code != 403 {
+		t.Fatalf("foreign origin: %d", code)
+	}
+	if n, _ := h.store.TotalKeys(); n != 0 {
+		t.Fatal("no key should have been created")
+	}
+	code, page := h.adminForm("/guard/keys", url.Values{"csrf": {h.guard.csrf}, "name": {"bob"}, "rpd": {"lots"}}, "")
+	if code != 400 || !strings.Contains(page, "Requests per day") || !strings.Contains(page, `value="bob"`) {
+		t.Fatalf("bad limit should re-show the form with an error: %d", code)
+	}
+}
+
+func TestParseLimit(t *testing.T) {
+	for in, want := range map[string]int64{"": 0, "500": 500, "1,000": 1000, "200k": 200000, "1.5m": 1500000, " 20 K ": 20000} {
+		if got, err := parseLimit(in); err != nil || got != want {
+			t.Errorf("%q: %d %v", in, got, err)
+		}
+	}
+	if _, err := parseLimit("-5"); err == nil {
+		t.Error("negative should fail")
 	}
 }

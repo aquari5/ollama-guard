@@ -1,0 +1,34 @@
+name: Using ollama-guard at work
+description: Tell us what your team needs (SSO, several Ollama servers, audit logs...). This shapes the paid Team edition.
+title: "[team] "
+labels: [team]
+body:
+  - type: input
+    id: who
+    attributes:
+      label: Company or team (optional)
+  - type: dropdown
+    id: size
+    attributes:
+      label: How many people or apps use your Ollama?
+      options: ["1-5", "6-25", "26-100", "100+"]
+  - type: dropdown
+    id: servers
+    attributes:
+      label: How many machines run Ollama?
+      options: ["1", "2-5", "6+"]
+  - type: checkboxes
+    id: needs
+    attributes:
+      label: What would you need?
+      options:
+        - label: Log in with Google / Microsoft / Okta (SSO)
+        - label: One gateway in front of several Ollama servers (load balancing, failover)
+        - label: Audit log export and retention
+        - label: Alerts (Slack/email) when a key hits its limit
+        - label: Budgets per team or department
+        - label: Support with a response-time guarantee
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else? Would you pay for it, and roughly how much?

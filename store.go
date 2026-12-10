@@ -113,7 +113,42 @@ CREATE TABLE IF NOT EXISTS usage (
 	duration_ms       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS usage_key_ts ON usage(key_id, ts);
+CREATE TABLE IF NOT EXISTS settings (
+	name  TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
 `
+
+func (s *Store) Setting(name string) (string, error) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE name = ?`, name).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return v, err
+}
+
+func (s *Store) SetSetting(name, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings (name, value) VALUES (?, ?)
+		ON CONFLICT(name) DO UPDATE SET value = excluded.value`, name, value)
+	return err
+}
+
+// TotalKeys counts keys ever created, revoked ones included.
+func (s *Store) TotalKeys() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM keys`).Scan(&n)
+	return n, err
+}
+
+// randomSecret returns n random bytes as hex.
+func randomSecret(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
 
 func OpenStore(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
@@ -139,12 +174,19 @@ var ErrKeyExists = errors.New("a key with this name already exists")
 
 // CreateKey stores a new key and returns the plain token (shown only once).
 func (s *Store) CreateKey(k Key) (string, error) {
-	raw := make([]byte, 20)
-	if _, err := rand.Read(raw); err != nil {
+	k.Name = strings.TrimSpace(k.Name)
+	if k.Name == "" {
+		return "", errors.New("key name is empty")
+	}
+	if k.RPD < 0 || k.TPD < 0 || k.RPM < 0 {
+		return "", errors.New("limits cannot be negative")
+	}
+	secret, err := randomSecret(20)
+	if err != nil {
 		return "", err
 	}
-	token := "og_" + hex.EncodeToString(raw)
-	_, err := s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, created_at)
+	token := "og_" + secret
+	_, err = s.db.Exec(`INSERT INTO keys (name, prefix, hash, rpd, tpd, rpm, models, admin, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		k.Name, token[:9], hashToken(token), k.RPD, k.TPD, k.RPM,
 		strings.Join(k.Models, ","), boolInt(k.Admin), time.Now().Unix())

@@ -1,0 +1,23 @@
+# Ollama + ollama-guard. Ollama has no published port, so the only way in is
+# through the guard on :11435.
+#   docker compose up -d
+#   docker compose logs guard      # shows your admin key and dashboard login once
+services:
+  ollama:
+    image: ollama/ollama
+    volumes: [ollama:/root/.ollama]
+    restart: unless-stopped
+    # NVIDIA GPU: uncomment
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+  guard:
+    image: ghcr.io/aquari5/ollama-guard:latest
+    depends_on: [ollama]
+    ports: ["11435:11435"]
+    volumes: [guard:/data]
+    restart: unless-stopped
+volumes:
+  ollama: {}
+  guard: {}
