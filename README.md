@@ -4,6 +4,8 @@
 
 Ollama has no authentication. If it listens on anything other than localhost (`OLLAMA_HOST=0.0.0.0`, a cloud VM, a forwarded port), anyone who finds port 11434 can run your models on your GPU, and also download or **delete** models. Scanners look for that port all day.
 
+![ollama-guard in a terminal: doctor checks that Ollama is not exposed, the first run prints an admin key and dashboard login, a request without a key is refused, a request with a key gets an answer, and a limited key is created](docs/demo.gif)
+
 ollama-guard sits in front of Ollama:
 
 ```
@@ -15,12 +17,12 @@ apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:1143
 - **Limits per key:** requests per day, tokens per day, requests per minute. Change them any time without changing the key, and give temporary keys an expiry date.
 - **Model allowlists.** A key can be limited to `llama3*`, and its model list only shows those models.
 - **Downloading and deleting models needs an admin key.**
-- **A dashboard** to create and revoke keys and see who uses what, plus **Prometheus metrics**.
+- **A dashboard** with a login page: create, edit and revoke keys, see who uses what and a 14-day usage chart. Plus **Prometheus metrics**.
 - **Built-in HTTPS** with automatic Let's Encrypt certificates (`--domain`), and **one command to run it in the background** at startup.
 - **`doctor`** tells you whether your Ollama is reachable from your network right now.
 - Streaming passes straight through, and token counts come from Ollama's own responses.
 
-![The ollama-guard dashboard: keys with their limits and usage today, a form to create a key, and recent requests](docs/dashboard.jpg)
+![The ollama-guard dashboard: a 14-day chart of tokens per day, and each key with its limits, usage today and when it was last used](docs/dashboard.jpg)
 
 ## Start in 30 seconds
 
@@ -28,6 +30,8 @@ apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:1143
 curl -fsSL https://raw.githubusercontent.com/aquari5/ollama-guard/main/install.sh | sh
 ollama-guard
 ```
+
+Or with Homebrew: `brew install aquari5/tap/ollama-guard`.
 
 The first start sets everything up and prints what you need, once:
 
@@ -65,7 +69,7 @@ sudo ollama-guard install-service --domain ai.example.com     # Linux server
 ollama-guard install-service --domain ai.example.com          # macOS (no sudo)
 ```
 
-ollama-guard gets a certificate from Let's Encrypt, renews it on its own, and redirects plain HTTP to HTTPS. Apps then use `https://ai.example.com/v1`. Using `--domain` means you accept the [Let's Encrypt terms](https://letsencrypt.org/repository/). Have your own certificate? Use `--tls-cert cert.pem --tls-key key.pem` instead.
+ollama-guard gets a certificate from Let's Encrypt, renews it on its own, and redirects plain HTTP to HTTPS. Apps then use `https://ai.example.com/v1`. Using `--domain` means you accept the [Let's Encrypt terms](https://letsencrypt.org/repository/). Have your own certificate? Use `--tls-cert cert.pem --tls-key key.pem` instead. Using a company CA that speaks ACME (step-ca, Let's Encrypt staging)? Add `--acme-directory https://ca.internal/acme/directory` and, if its root is not trusted system-wide, `--acme-ca root.pem`.
 
 ### With Docker
 
@@ -98,7 +102,7 @@ client = ollama.Client(host="http://your-host:11435", headers={"Authorization": 
 
 ```console
 $ ollama-guard doctor
-  ✓  Ollama 0.13.0 is running at http://127.0.0.1:11434
+  ✓  Ollama 0.40.21 is running at http://127.0.0.1:11434
   ✗  PUBLIC address 203.0.113.7:11434 answers as Ollama: anyone on the internet can use (and delete) your models, no password needed
 ```
 
@@ -141,7 +145,9 @@ ollama-guard uninstall-service
 ollama-guard doctor
 ```
 
-`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--keep-days 90` (how long the request log is kept; 0 = forever), `--domain` and `--email` (HTTPS via Let's Encrypt), `--tls-cert`/`--tls-key` (your own certificate), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_KEEP_DAYS`, `OLLAMA_GUARD_DOMAIN`, `OLLAMA_GUARD_EMAIL`, `OLLAMA_GUARD_DB`.
+`serve` flags: `--listen :11435`, `--upstream http://127.0.0.1:11434`, `--admin-password` (fixed password instead of a generated one), `--keep-days 90` (how long the request log is kept; 0 = forever), `--domain` and `--email` (HTTPS via Let's Encrypt), `--acme-directory`/`--acme-ca` (another ACME server), `--tls-cert`/`--tls-key` (your own certificate), `--db PATH`. Environment variables: `OLLAMA_GUARD_LISTEN`, `OLLAMA_GUARD_UPSTREAM`, `OLLAMA_GUARD_ADMIN_PASSWORD`, `OLLAMA_GUARD_KEEP_DAYS`, `OLLAMA_GUARD_DOMAIN`, `OLLAMA_GUARD_EMAIL`, `OLLAMA_GUARD_DB`.
+
+The dashboard is at `/guard` with a login page (user `admin`). `/metrics` and `/guard/api/usage` also accept HTTP Basic auth, for Prometheus and scripts. Forgot the password? `ollama-guard reset-password` prints a new one and logs every browser out.
 
 Data lives in one SQLite file in your user config directory (`~/Library/Application Support/ollama-guard/` on macOS, `~/.config/ollama-guard/` on Linux). Keys and the password are stored only as SHA-256 hashes.
 
@@ -158,7 +164,8 @@ Metrics: `ollama_guard_requests_total{key,model,status}`, `ollama_guard_tokens_t
 
 ## Good to know
 
-- Daily limits are checked when a request starts, so one long answer can take a key slightly over its token limit.
+- Request limits are exact even under parallel load. Token limits are checked when a request starts, so one long answer can take a key slightly over its token limit.
+- Overhead is small: in a local load test ollama-guard handled about 13,700 requests per second with limits on, far more than any GPU can answer.
 - Per-minute counters live in memory, while daily usage is stored in SQLite and survives restarts.
 - Streamed OpenAI-style answers only carry token counts if the client asks for them. ollama-guard asks Ollama on the client's behalf, counts the tokens, and removes that extra chunk before the client sees it, unless the client asked for it too.
 - Revoking a key frees its name, so you can create a new "alice" while the old key's history stays in the log.
@@ -168,6 +175,10 @@ Metrics: `ollama_guard_requests_total{key,model,status}`, `ollama_guard_tokens_t
 ## Using it at work?
 
 We are planning a Team edition: login with Google or Microsoft, one gateway for several Ollama servers, audit-log export, alerts and team budgets. [Tell us what you need](https://github.com/aquari5/ollama-guard/issues/new?template=team.yml); it decides what gets built first. The core stays free and MIT-licensed.
+
+## Security
+
+Found a vulnerability? Please report it privately, see [SECURITY.md](SECURITY.md). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

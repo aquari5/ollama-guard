@@ -377,7 +377,9 @@ func (g *Guard) reject(w http.ResponseWriter, key *Key, status int, code, msg st
 func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg, "code": code})
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false) // show "<key>", not "\u003ckey\u003e", in terminals
+	enc.Encode(map[string]string{"error": msg, "code": code})
 }
 
 // rpmLimiter is a sliding one-minute window per key, kept in memory.

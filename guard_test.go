@@ -787,3 +787,11 @@ func (h *harness) adminCreate(vals url.Values) string {
 	}
 	return string(b)
 }
+
+func TestErrorsAreReadableInTerminals(t *testing.T) {
+	h := newHarness(t)
+	_, body := h.do("GET", "/api/tags", "", "")
+	if !strings.Contains(body, "Bearer <key>") {
+		t.Fatalf("error should show <key> literally: %s", body)
+	}
+}

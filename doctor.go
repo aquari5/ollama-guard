@@ -84,7 +84,6 @@ func cmdDoctor(args []string, out io.Writer) (int, error) {
 	}
 	base := strings.TrimRight(*upstream, "/")
 
-	fmt.Fprintln(out, "ollama-guard doctor")
 	fmt.Fprintln(out)
 
 	c := &http.Client{Timeout: 3 * time.Second}
