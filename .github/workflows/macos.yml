@@ -1,0 +1,29 @@
+name: macos
+# macOS runners are scarce on free accounts, so this runs weekly, on release
+# tags, and by hand (Actions tab -> macos -> Run workflow), not on every push.
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: smoke test
+        run: |
+          CGO_ENABLED=0 go build -o ollama-guard .
+          scripts/smoke.sh ./ollama-guard
+      - name: launchd service file is valid
+        run: |
+          ./ollama-guard install-service --dry-run | sed -n '/<?xml/,/<\/plist>/p' > svc.plist
+          plutil -lint svc.plist

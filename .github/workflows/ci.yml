@@ -4,12 +4,19 @@ on:
     branches: [main]
   pull_request:
 
+# A newer push replaces an older run that is still going.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # macOS runs in macos.yml: its runners often queue so long that GitHub
+        # cancels the job, which made every push look failed.
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -23,7 +30,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then go test ./...; else go test -race ./...; fi
-      - name: smoke test (macOS, Linux)
+      - name: smoke test (Linux)
         if: runner.os != 'Windows'
         run: |
           CGO_ENABLED=0 go build -o ollama-guard .
