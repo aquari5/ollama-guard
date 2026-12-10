@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Homebrew: `brew install aquari5/tap/ollama-guard`.
+
 ## 0.3.0
 
 - **Dashboard login page** with logout, sessions that survive restarts, and a lockout after five wrong passwords. Basic auth still works for Prometheus and scripts.

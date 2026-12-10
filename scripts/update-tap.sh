@@ -16,7 +16,6 @@ cat > "$WORK/tap/Formula/ollama-guard.rb" <<RUBY
 class OllamaGuard < Formula
   desc "API keys, quotas and usage stats for Ollama"
   homepage "https://github.com/$REPO"
-  version "$VER"
   license "MIT"
 
   on_macos do
@@ -60,7 +59,20 @@ class OllamaGuard < Formula
 end
 RUBY
 cd "$WORK/tap"
+git checkout -q -B main   # also works for a brand-new, empty tap repository
+if [ ! -f README.md ]; then
+  cat > README.md <<'MD'
+# aquari5/homebrew-tap
+
+```sh
+brew install aquari5/tap/ollama-guard
+```
+
+[ollama-guard](https://github.com/aquari5/ollama-guard): API keys, quotas and usage stats for Ollama.
+MD
+  git add README.md
+fi
 git add Formula/ollama-guard.rb
 git -c user.name=aquari5 -c user.email="$(gh api user --jq '.id')+aquari5@users.noreply.github.com" commit -q -m "ollama-guard $VER"
-git push -q
+git push -q -u origin main
 echo "Formula updated to $VER"
