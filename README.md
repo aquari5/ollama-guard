@@ -31,8 +31,6 @@ curl -fsSL https://raw.githubusercontent.com/aquari5/ollama-guard/main/install.s
 ollama-guard
 ```
 
-Or with Homebrew: `brew install aquari5/tap/ollama-guard`.
-
 The first start sets everything up and prints what you need, once:
 
 ```

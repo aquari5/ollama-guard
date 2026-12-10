@@ -7,7 +7,7 @@
 - **Daily limits are now exact and fast.** Parallel requests can no longer overshoot a request limit, and checking a limit no longer slows down as the usage log grows: about 13,700 req/s with limits, versus 1,800 before.
 - `--acme-directory` and `--acme-ca` for getting certificates from a company CA or Let's Encrypt staging.
 - Creating a key in the dashboard can no longer happen twice on reload. Snippets use a model you actually have.
-- Error messages show `<key>` instead of `\u003ckey\u003e`. Homebrew: `brew install aquari5/tap/ollama-guard`.
+- Error messages show `<key>` instead of `\u003ckey\u003e`.
 - CI now runs on Linux, macOS and Windows, installs the systemd service, tests the Docker image, and gets a real certificate from Pebble.
 
 ## 0.2.0
