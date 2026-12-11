@@ -13,7 +13,7 @@ apps and teammates ──► ollama-guard :11435 ──► Ollama 127.0.0.1:1143
      (API key)        keys · limits · stats
 ```
 
-- **A key per person or app.** Works with Ollama clients, the OpenAI SDK and Open WebUI.
+- **A key per person or app.** Works with the `ollama` CLI, Ollama libraries, the OpenAI SDK and Open WebUI.
 - **Limits per key:** requests per day, tokens per day, requests per minute. Change them any time without changing the key, and give temporary keys an expiry date.
 - **Model allowlists.** A key can be limited to `llama3*`, and its model list only shows those models.
 - **Downloading and deleting models needs an admin key.**
@@ -83,6 +83,15 @@ This runs Ollama with no published port, so the only way in is through the guard
 
 ## Connect your apps
 
+The `ollama` CLI cannot send an API key, so put the key in `OLLAMA_HOST`:
+
+```sh
+export OLLAMA_HOST=http://your-host:11435/og_…
+ollama run llama3.2
+```
+
+The same works for any app that takes a URL but has no API key field: put the key after the host, e.g. `http://your-host:11435/og_…/v1`. Where an app does have a key field, use it, because URLs end up in logs more easily.
+
 ```sh
 curl http://your-host:11435/api/chat -H "Authorization: Bearer og_…" \
   -d '{"model":"llama3.2","messages":[{"role":"user","content":"hi"}]}'
@@ -122,11 +131,13 @@ Requests refused for a limit come with status 429 and a `Retry-After` header, so
 
 | Code | Status | When |
 |---|---|---|
-| `missing_key` / `invalid_key` / `expired_key` | 401 | no key, unknown or revoked key, key past its expiry date |
+| `missing_key` / `invalid_key` / `expired_key` | 403 (401 on `/v1`) | no key, unknown or revoked key, key past its expiry date |
 | `admin_only` | 403 | pull/push/create/copy/delete with a non-admin key |
 | `model_not_allowed` | 403 | the model is not on the key's allowlist |
 | `daily_requests` / `daily_tokens` / `rate_limit` | 429 | over a limit |
 | `upstream_unreachable` | 502 | Ollama is not running |
+
+A missing or wrong key gets 403 on Ollama's own API, because the `ollama` CLI reads any 401 as "sign in to ollama.com" and would hide the real message. The OpenAI-compatible `/v1` API answers 401, as OpenAI SDKs expect. `GET /` answers `ollama-guard is running` without a key, for health checks and the CLI's startup check.
 
 ## Command line
 

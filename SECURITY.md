@@ -20,4 +20,5 @@ Only the latest release gets security fixes. Upgrading is a matter of replacing 
 - Every dashboard form carries a CSRF token and cross-origin submissions are refused.
 - Five wrong passwords from one address lock that address out for ten minutes.
 - API keys are removed before a request is forwarded to Ollama.
+- A key can also be the first part of the URL path, for the `ollama` CLI (`OLLAMA_HOST=http://host:11435/og_…`). It is cut from the path before any check, before the request is logged and before it is forwarded. A proxy in front of ollama-guard may log full URLs, so use the `Authorization` header where an app offers it.
 - Paths are normalised before access checks, so `//api/pull` or `/api/x/../delete` cannot slip past the admin-only rule.

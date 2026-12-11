@@ -426,6 +426,7 @@ func cmdKeys(args []string) error {
 		fmt.Println("Use it like this:")
 		fmt.Printf("  curl http://localhost:11435/api/tags -H 'Authorization: Bearer %s'\n", token)
 		fmt.Printf("  OpenAI SDK: base_url=\"http://<host>:11435/v1\", api_key=\"%s\"\n", token)
+		fmt.Printf("  ollama CLI: OLLAMA_HOST=http://<host>:11435/%s ollama list\n", token)
 		return nil
 	case "edit":
 		if name == "" || len(set) == 0 || (len(set) == 1 && set["db"]) {

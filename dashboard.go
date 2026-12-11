@@ -500,6 +500,8 @@ details summary{cursor:pointer;font-size:12px;margin-top:6px}
 <div class="copyrow" style="margin:10px 0 14px"><code id="tok">{{.Token}}</code><button class="primary" data-copy="tok">Copy</button></div>
 <div class="muted">curl</div>
 <pre>curl {{$.BaseURL}}/api/chat -H "Authorization: Bearer {{.Token}}" -d '{"model":"{{$.ExampleModel}}","messages":[{"role":"user","content":"Hi"}]}'</pre>
+<div class="muted">ollama CLI</div>
+<pre>OLLAMA_HOST={{$.BaseURL}}/{{.Token}} ollama run {{$.ExampleModel}}</pre>
 <div class="muted">Python (OpenAI SDK)</div>
 <pre>from openai import OpenAI
 client = OpenAI(base_url="{{$.BaseURL}}/v1", api_key="{{.Token}}")</pre>

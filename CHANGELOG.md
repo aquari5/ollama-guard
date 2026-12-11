@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
+- **Works with the `ollama` CLI.** It cannot send an API key, so put the key in the address: `OLLAMA_HOST=http://host:11435/og_… ollama run llama3.2`. Any app that takes a URL but no key can do the same. The key is cut from the path before checks, logging and forwarding.
+- **The `ollama` CLI now says why it was refused** ("missing API key", "needs an admin key") instead of "something went wrong". For this, a missing or wrong key on Ollama's own API now gets 403; the OpenAI-compatible `/v1` API keeps 401.
+- `GET /` answers `ollama-guard is running` without a key, like Ollama's own health check.
+- The dashboard and `keys create` show the `ollama` CLI line for each new key.
 - Homebrew: `brew install aquari5/tap/ollama-guard`.
 
 ## 0.3.0

@@ -89,8 +89,16 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// past the checks below, and forward exactly the path we checked.
 	r.URL.Path = path.Clean("/" + r.URL.Path)
 	r.URL.RawPath = ""
+	pathKey := takePathKey(r)
 
 	switch p := r.URL.Path; {
+	case p == "/" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		// Ollama's own "is it up?" check. The ollama CLI sends it before
+		// every command; answering it lets the CLI go on and show the real
+		// reason for a refusal instead of "something went wrong".
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		io.WriteString(w, "ollama-guard is running\n")
+		return
 	case p == "/healthz":
 		w.Header().Set("Content-Type", "text/plain")
 		io.WriteString(w, "ok\n")
@@ -116,7 +124,14 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	token := extractToken(r)
 	if token == "" {
-		g.reject(w, nil, http.StatusUnauthorized, "missing_key", "missing API key: send the header 'Authorization: Bearer <key>'")
+		token = pathKey
+	}
+	if token == "" {
+		msg := "missing API key: send the header 'Authorization: Bearer <key>'"
+		if strings.HasPrefix(r.UserAgent(), "ollama/") {
+			msg = "missing API key: put it in OLLAMA_HOST, e.g. OLLAMA_HOST=http://<host>:11435/<key>"
+		}
+		g.reject(w, nil, authStatus(r), "missing_key", msg)
 		return
 	}
 	key, err := g.store.KeyByToken(token)
@@ -126,11 +141,11 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if key == nil || key.Revoked {
-		g.reject(w, nil, http.StatusUnauthorized, "invalid_key", "invalid or revoked API key")
+		g.reject(w, nil, authStatus(r), "invalid_key", "invalid or revoked API key")
 		return
 	}
 	if key.Expired(g.now()) {
-		g.reject(w, key, http.StatusUnauthorized, "expired_key", "this API key expired on "+key.ExpiresAt.UTC().Format("2006-01-02 15:04")+" UTC")
+		g.reject(w, key, authStatus(r), "expired_key", "this API key expired on "+key.ExpiresAt.UTC().Format("2006-01-02 15:04")+" UTC")
 		return
 	}
 	if isManagementCall(r) && !key.Admin {
@@ -177,6 +192,34 @@ func (g *Guard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	info := &reqInfo{key: key, model: model, method: r.Method, path: r.URL.Path, start: now, stripUsage: stripUsage}
 	g.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxKey{}, info)))
+}
+
+// takePathKey accepts a key as the first part of the path, for clients that
+// take a base URL but no headers. The ollama CLI is one:
+// OLLAMA_HOST=http://host:11435/og_… makes it call /og_…/api/tags. The key
+// is cut from the path before anything else looks at it, so the access
+// checks, the usage log and Ollama only ever see /api/tags.
+func takePathKey(r *http.Request) string {
+	rest, ok := strings.CutPrefix(r.URL.Path, "/og_")
+	if !ok {
+		return ""
+	}
+	secret, tail, _ := strings.Cut(rest, "/")
+	if len(secret) != 40 || strings.Trim(secret, "0123456789abcdefABCDEF") != "" {
+		return ""
+	}
+	r.URL.Path = path.Clean("/" + tail)
+	return "og_" + secret
+}
+
+// authStatus is the status for a missing, unknown or expired key: 401 on the
+// OpenAI-compatible API, where SDKs expect it, and 403 elsewhere, because the
+// ollama CLI reads any 401 as "sign in to ollama.com" and hides our message.
+func authStatus(r *http.Request) int {
+	if r.URL.Path == "/v1" || strings.HasPrefix(r.URL.Path, "/v1/") {
+		return http.StatusUnauthorized
+	}
+	return http.StatusForbidden
 }
 
 func extractToken(r *http.Request) string {

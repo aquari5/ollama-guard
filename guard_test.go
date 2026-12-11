@@ -150,16 +150,16 @@ func (h *harness) lastUsage() UsageRow {
 
 func TestRejectsMissingAndBadKeys(t *testing.T) {
 	h := newHarness(t)
-	if code, _ := h.do("GET", "/api/tags", "", ""); code != 401 {
-		t.Fatalf("no key: got %d, want 401", code)
+	if code, _ := h.do("GET", "/api/tags", "", ""); code != 403 {
+		t.Fatalf("no key: got %d, want 403", code)
 	}
-	if code, _ := h.do("GET", "/api/tags", "og_nope", ""); code != 401 {
-		t.Fatalf("bad key: got %d, want 401", code)
+	if code, _ := h.do("GET", "/api/tags", "og_nope", ""); code != 403 {
+		t.Fatalf("bad key: got %d, want 403", code)
 	}
 	tok := h.key(Key{Name: "bob"})
 	h.store.RevokeKey("bob")
-	if code, _ := h.do("GET", "/api/tags", tok, ""); code != 401 {
-		t.Fatalf("revoked key: got %d, want 401", code)
+	if code, _ := h.do("GET", "/api/tags", tok, ""); code != 403 {
+		t.Fatalf("revoked key: got %d, want 403", code)
 	}
 	if n := len(h.fake.calls); n != 0 {
 		t.Fatalf("rejected requests reached Ollama %d times", n)
@@ -559,7 +559,7 @@ func TestDashboardCreatesAndRevokesKeys(t *testing.T) {
 	if code, _ := h.adminForm("/guard/keys/revoke", url.Values{"csrf": {h.guard.csrf}, "name": {"alice-2"}}, ""); code != 303 {
 		t.Fatalf("revoke: %d", code)
 	}
-	if code, _ := h.do("GET", "/api/tags", token, ""); code != 401 {
+	if code, _ := h.do("GET", "/api/tags", token, ""); code != 403 {
 		t.Fatal("revoked key should stop working")
 	}
 }
@@ -602,7 +602,7 @@ func TestRevokedNameCanBeReused(t *testing.T) {
 	if code, _ := h.do("GET", "/api/tags", fresh, ""); code != 200 {
 		t.Fatal("new alice key should work")
 	}
-	if code, _ := h.do("GET", "/api/tags", old, ""); code != 401 {
+	if code, _ := h.do("GET", "/api/tags", old, ""); code != 403 {
 		t.Fatal("old alice key must stay revoked")
 	}
 	if _, err := h.store.CreateKey(Key{Name: "alice"}); err != ErrKeyExists {
@@ -701,7 +701,7 @@ func TestExpiredKeyIsRefused(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	h.guard.now = func() time.Time { return time.Now().Add(2 * time.Hour) }
 	code, body := h.do("GET", "/api/tags", tok, "")
-	if code != 401 || !strings.Contains(body, "expired") {
+	if code != 403 || !strings.Contains(body, "expired") {
 		t.Fatalf("after expiry: %d %s", code, body)
 	}
 }
@@ -793,5 +793,71 @@ func TestErrorsAreReadableInTerminals(t *testing.T) {
 	_, body := h.do("GET", "/api/tags", "", "")
 	if !strings.Contains(body, "Bearer <key>") {
 		t.Fatalf("error should show <key> literally: %s", body)
+	}
+}
+
+func TestKeyInPathForOllamaCLI(t *testing.T) {
+	h := newHarness(t)
+	tok := h.key(Key{Name: "cli"})
+	code, body := h.do("GET", "/"+tok+"/api/tags", "", "")
+	if code != 200 || !strings.Contains(body, "llama3.2") {
+		t.Fatalf("key in path: %d %s", code, body)
+	}
+	h.fake.mu.Lock()
+	seen := h.fake.calls[len(h.fake.calls)-1]
+	h.fake.mu.Unlock()
+	if seen != "GET /api/tags" {
+		t.Fatalf("Ollama saw %q, the key must be cut from the path", seen)
+	}
+	if u := h.lastUsage(); u.Path != "/api/tags" || u.KeyName != "cli" {
+		t.Fatalf("usage log: %+v", u)
+	}
+	// The key is cut before the admin-only check, so it cannot hide the path.
+	if code, body := h.do("DELETE", "/"+tok+"/api/delete", "", `{"model":"llama3.2"}`); code != 403 || !strings.Contains(body, "admin") {
+		t.Fatalf("delete with a normal key in the path: %d %s", code, body)
+	}
+	if code, body := h.do("GET", "/"+tok+"/api/../api/delete", "", ""); code != 403 || !strings.Contains(body, "admin") {
+		t.Fatalf("dot segments after the key: %d %s", code, body)
+	}
+	// The CLI's heartbeat goes to /<key>/.
+	if code, _ := h.do("HEAD", "/"+tok+"/", "", ""); code != 200 {
+		t.Fatalf("heartbeat with key in path: %d", code)
+	}
+	// A wrong key in the path is refused, not ignored.
+	if code, body := h.do("GET", "/og_"+strings.Repeat("0", 40)+"/api/tags", "", ""); code != 403 || !strings.Contains(body, "invalid") {
+		t.Fatalf("unknown key in path: %d %s", code, body)
+	}
+	// Something that only starts like a key is left alone.
+	if code, body := h.do("GET", "/og_x/api/tags", "", ""); code != 403 || !strings.Contains(body, "missing") {
+		t.Fatalf("not a key: %d %s", code, body)
+	}
+}
+
+func TestOllamaCLISeesWhyItWasRefused(t *testing.T) {
+	h := newHarness(t)
+	// The CLI's heartbeat must pass without a key...
+	for _, m := range []string{"HEAD", "GET"} {
+		if code, _ := h.do(m, "/", "", ""); code != 200 {
+			t.Fatalf("%s / without key: %d", m, code)
+		}
+	}
+	// ...so its next call can show this. A 401 would make it say "sign in".
+	req, _ := http.NewRequest("POST", h.srv.URL+"/api/show", strings.NewReader(`{"model":"llama3.2"}`))
+	req.Header.Set("User-Agent", "ollama/0.40.21 (arm64 darwin) Go/go1.25.0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 403 || !strings.Contains(string(b), "OLLAMA_HOST") {
+		t.Fatalf("ollama CLI without key: %d %s", resp.StatusCode, b)
+	}
+	// OpenAI SDKs expect a 401 for a missing key.
+	if code, _ := h.do("GET", "/v1/models", "", ""); code != 401 {
+		t.Fatalf("/v1 without key: got %d, want 401", code)
+	}
+	if n := len(h.fake.calls); n != 0 {
+		t.Fatalf("Ollama was called %d times", n)
 	}
 }
