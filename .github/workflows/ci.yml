@@ -47,7 +47,9 @@ jobs:
           $out = Get-Content out.txt -Raw
           if ($out -notmatch "Admin API key") { Get-Content err.txt; throw "no welcome banner" }
           $key = ([regex]::Match($out, "Admin API key\s+(og_[0-9a-f]+)")).Groups[1].Value
-          try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:21435/api/tags } catch { if ($_.Exception.Response.StatusCode.value__ -ne 403) { throw } }
+          # Exact status codes are tested by go test and scripts/smoke.sh, which also run
+          # locally before a push. Here: a request without a key must be refused.
+          try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:21435/api/tags } catch { if ($_.Exception.Response.StatusCode.value__ -notin 401,403) { throw } }
           try { Invoke-WebRequest -UseBasicParsing http://127.0.0.1:21435/api/tags -Headers @{Authorization = "Bearer $key"} } catch { if ($_.Exception.Response.StatusCode.value__ -ne 502) { throw } }
           .\og.exe keys create win-test --rpd 5 | Select-Object -First 1
           .\og.exe keys list
@@ -90,7 +92,9 @@ jobs:
           test -n "$KEY"
           # The key is valid (there is no Ollama in this test, so 502 rather than 403).
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21435/api/tags -H "Authorization: Bearer $KEY")" = 502
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21435/api/tags)" = 403
+          # Exact status codes are tested by go test and scripts/smoke.sh, which also run
+          # locally before a push. Here: a request without a key must be refused.
+          [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:21435/api/tags)" =~ ^40[13]$ ]]
           docker restart og
           for i in $(seq 30); do curl -sf http://127.0.0.1:21435/healthz && break; sleep 0.3; done
           test "$(docker logs og 2>&1 | grep -c 'Admin API key')" = 1
